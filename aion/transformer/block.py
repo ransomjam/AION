@@ -119,30 +119,22 @@ class TransformerEncoderBlock(TransformerBlock):
         self,
         x: Tensor,
         mask: AttentionMask | None = None,
+        *,
+        kv_cache=None,
+        layer_idx: int = 0,
     ) -> tuple[Tensor, np.ndarray]:
-        """Apply one encoder block.
-
-        Parameters
-        ----------
-        x:
-            Input of shape ``[batch, seq, d_model]``.
-        mask:
-            Optional ``AttentionMask`` for self-attention.
-
-        Returns
-        -------
-        output:
-            Shape ``[batch, seq, d_model]``.
-        attn_weights:
-            Detached ``np.ndarray`` of shape ``[batch, n_heads, seq, seq]``.
-        """
+        """Apply one encoder block."""
         if self.pre_norm:
             x_n = self.norm1(x)
-            attn_out, weights = self.attn(x_n, x_n, x_n, mask)
+            attn_out, weights = self.attn(
+                x_n, x_n, x_n, mask, kv_cache=kv_cache, layer_idx=layer_idx
+            )
             x = add(x, self.drop(attn_out))
             x = add(x, self.drop(self.ffn(self.norm2(x))))
         else:
-            attn_out, weights = self.attn(x, x, x, mask)
+            attn_out, weights = self.attn(
+                x, x, x, mask, kv_cache=kv_cache, layer_idx=layer_idx
+            )
             x = self.norm1(add(x, self.drop(attn_out)))
             x = self.norm2(add(x, self.drop(self.ffn(x))))
         return x, weights

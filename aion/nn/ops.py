@@ -34,7 +34,7 @@ import numpy as np
 from aion import backend
 from aion.backend import xp
 
-from .tensor import Tensor
+from .tensor import Tensor, is_grad_enabled
 
 
 # ── internal helpers ──────────────────────────────────────────────────────────
@@ -44,7 +44,7 @@ from .tensor import Tensor
 t_sum: "Callable" = None  # type: ignore[assignment]
 
 def _needs_grad(*tensors: Tensor) -> bool:
-    return any(t.requires_grad for t in tensors)
+    return is_grad_enabled() and any(t.requires_grad for t in tensors)
 
 
 def _unbroadcast(grad: np.ndarray, shape: tuple) -> np.ndarray:

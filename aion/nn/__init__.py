@@ -21,25 +21,25 @@ Trainer, TrainingResult — training loop
 ModelStore, ModelNotFound — model persistence
 """
 
-from .tensor import Tensor, tensor
+from .tensor import Tensor, is_grad_enabled, no_grad, tensor
 from .parameter import Parameter
 from .module import Module
 from .layers import EmbeddingLayer, Linear, ReLU, Sigmoid, Tanh
 from .sequential import Sequential
 from .loss import BCELoss, CrossEntropyLoss, MSELoss
-from .optim import Adam, SGD
+from .optim import Adam, AdamW, SGD
 from .trainer import Trainer, TrainingResult
 from .store import ModelNotFound, ModelStore
 
 __all__ = [
-    "Tensor", "tensor",
+    "Tensor", "tensor", "no_grad", "is_grad_enabled",
     "Parameter",
     "Module",
     "Sequential",
     "Linear", "EmbeddingLayer",
     "ReLU", "Tanh", "Sigmoid",
     "CrossEntropyLoss", "MSELoss", "BCELoss",
-    "SGD", "Adam",
+    "SGD", "Adam", "AdamW",
     "Trainer", "TrainingResult",
     "ModelStore", "ModelNotFound",
 ]

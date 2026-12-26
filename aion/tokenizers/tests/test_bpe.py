@@ -160,6 +160,37 @@ class TestByteLevelBPETokenizer(unittest.TestCase):
         with self.assertRaises(TypeError):
             Tokenizer()
 
+    def test_chat_special_tokens_atomic_and_persist(self):
+        from aion.tokenizers.bpe import CHAT_SPECIAL_TOKENS
+        tok = ByteLevelBPETokenizer()
+        tok.train(TINY_CORPUS, vocab_size=310, extra_specials=CHAT_SPECIAL_TOKENS)
+        for sp in CHAT_SPECIAL_TOKENS:
+            tid = tok.token_to_id(sp)
+            self.assertIsNotNone(tid)
+            self.assertEqual(tok.encode(sp), [tid])
+
+        sample = "<|system|>You are AION.<|eot|><|user|>Hi!<|eot|><|assistant|>"
+        ids = tok.encode(sample)
+        self.assertEqual(ids[0], tok.token_to_id("<|system|>"))
+        self.assertEqual(ids[-1], tok.token_to_id("<|assistant|>"))
+        self.assertEqual(tok.decode(ids, skip_special_tokens=True), "You are AION.Hi!")
+        self.assertEqual(tok.decode(ids, skip_special_tokens=False), sample)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tok.save(Path(tmp))
+            loaded = ByteLevelBPETokenizer.load(Path(tmp))
+            self.assertEqual(loaded.encode(sample), ids)
+            self.assertEqual(loaded.eot_id, tok.token_to_id("<|eot|>"))
+
+    def test_add_special_tokens_post_training(self):
+        tok = ByteLevelBPETokenizer()
+        tok.train(TINY_CORPUS, vocab_size=290)
+        old_size = tok.vocab_size
+        added = tok.add_special_tokens(["<|user|>", "<|eot|>"])
+        self.assertEqual(tok.vocab_size, old_size + 2)
+        self.assertEqual(tok.encode("<|user|>hi<|eot|>")[0], added[0])
+        self.assertEqual(tok.encode("<|user|>hi<|eot|>")[-1], added[1])
+
 
 class TestTokenizerAbstraction(unittest.TestCase):
     def test_tokenizer_is_abstract(self):

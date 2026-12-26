@@ -115,6 +115,11 @@ class TokenizerStore:
         vocab_text = (model_dir / "vocabulary.json").read_text(encoding="utf-8")
         vocab_fp = fingerprint(vocab_text)
 
+        special_tokens = (
+            list(tokenizer.special_tokens)
+            if hasattr(tokenizer, "special_tokens")
+            else list(("<pad>", "<unk>", "<bos>", "<eos>"))
+        )
         manifest = {
             "schema_version": SCHEMA_VERSION,
             "id": tokenizer_id,
@@ -125,7 +130,7 @@ class TokenizerStore:
             "dataset_fingerprint": dataset_fingerprint,
             "vocab_size": tokenizer.vocab_size,
             "merge_count": len(training_result.merge_history),
-            "special_tokens": list(("<pad>", "<unk>", "<bos>", "<eos>")),
+            "special_tokens": special_tokens,
             "params": params or {},
             "status": "experimental",
             "created_at": now_iso(),

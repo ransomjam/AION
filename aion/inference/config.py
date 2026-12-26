@@ -33,7 +33,9 @@ class GenerationConfig:
     max_new_tokens: int = 128
     max_context_len: int = 512        # total context window (prompt + generated)
     stop_sequences: list[str] = field(default_factory=list)
+    stop_token_ids: list[int] = field(default_factory=list)
     stop_on_eos: bool = True
+    use_kv_cache: bool = True
 
     # ── output options ────────────────────────────────────────────────────────
     top_candidates: int = 20          # candidates stored per TokenStep

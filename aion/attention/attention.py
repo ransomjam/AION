@@ -36,6 +36,7 @@ import math
 
 import numpy as np
 
+from aion.backend import xp
 from aion.nn.init import xavier_uniform
 from aion.nn.module import Module
 from aion.nn.ops import add, matmul, reshape, softmax, transpose
@@ -43,6 +44,39 @@ from aion.nn.parameter import Parameter
 from aion.nn.tensor import Tensor
 
 from .mask import AttentionMask
+
+
+class KVCache:
+    """Per-layer Key/Value cache for incremental autoregressive decoding.
+
+    Stores detached device arrays of shape ``[batch, n_heads, seq_len, d_head]``
+    keyed by layer index so each decode step only projects the newly generated
+    token rather than recomputing the entire prefix.
+    """
+
+    def __init__(self) -> None:
+        self._layers: dict[int, tuple] = {}
+
+    @property
+    def seq_len(self) -> int:
+        if not self._layers:
+            return 0
+        first_k, _ = next(iter(self._layers.values()))
+        return int(first_k.shape[2])
+
+    def update(self, layer_idx: int, k_new, v_new):
+        """Append ``(k_new, v_new)`` to layer ``layer_idx`` and return full ``(K, V)``."""
+        if layer_idx in self._layers:
+            k_prev, v_prev = self._layers[layer_idx]
+            k_all = xp.concatenate([k_prev, k_new], axis=2)
+            v_all = xp.concatenate([v_prev, v_new], axis=2)
+        else:
+            k_all, v_all = k_new, v_new
+        self._layers[layer_idx] = (k_all, v_all)
+        return k_all, v_all
+
+    def reset(self) -> None:
+        self._layers.clear()
 
 
 class _PrecomputedMask(AttentionMask):
@@ -205,28 +239,11 @@ class MultiHeadAttention(Module):
         K: Tensor,
         V: Tensor,
         mask: AttentionMask | None = None,
+        *,
+        kv_cache: KVCache | None = None,
+        layer_idx: int = 0,
     ) -> tuple[Tensor, np.ndarray]:
-        """Compute multi-head attention.
-
-        Parameters
-        ----------
-        Q:
-            Query input, shape ``[batch, seq_q, d_model]``.
-        K:
-            Key input, shape ``[batch, seq_k, d_model]``.
-        V:
-            Value input, shape ``[batch, seq_k, d_model]``.
-        mask:
-            Optional ``AttentionMask`` applied inside each head.
-
-        Returns
-        -------
-        output:
-            Shape ``[batch, seq_q, d_model]``.
-        all_weights:
-            Plain ``np.ndarray`` of shape ``[batch, n_heads, seq_q, seq_k]``.
-            Detached from the autograd graph — safe for visualization.
-        """
+        """Compute multi-head attention (with optional KV cache for decoding)."""
         batch, seq_q, _ = Q.shape
         seq_k = K.shape[1]
         H, D = self.n_heads, self.d_head
@@ -241,35 +258,42 @@ class MultiHeadAttention(Module):
         K_h = self._split_heads(K_proj, batch, seq_k, H, D)
         V_h = self._split_heads(V_proj, batch, seq_k, H, D)
 
+        past_len = 0
+        if kv_cache is not None:
+            past_len = kv_cache.seq_len if layer_idx in kv_cache._layers else 0
+            k_all, v_all = kv_cache.update(layer_idx, K_h.data, V_h.data)
+            K_h = Tensor(k_all, requires_grad=False, dtype=K_h.data.dtype)
+            V_h = Tensor(v_all, requires_grad=False, dtype=V_h.data.dtype)
+            seq_k = int(k_all.shape[2])
+
         # Merge batch and head dims for a single batched SDPA call:
         # [batch, n_heads, seq, d_head] → [batch*n_heads, seq, d_head]
         Q_flat = reshape(Q_h, (batch * H, seq_q, D))
         K_flat = reshape(K_h, (batch * H, seq_k, D))
         V_flat = reshape(V_h, (batch * H, seq_k, D))
 
-        # Expand the mask bias so it broadcasts over the flattened batch*head
-        # axis.  A [1, seq_q, seq_k] bias broadcasts over [batch*H, ...] on its
-        # own, so a mask that is identical for every batch element and head — a
-        # causal mask, the only kind a decoder uses — needs no expansion at all.
-        #
-        # Materialising it was expensive out of proportion to its content: it is
-        # a constant triangle, but `broadcast_to(...).reshape(...)` forces a real
-        # [batch*H, seq_q, seq_k] array, which is then copied host-to-device once
-        # per layer per step.  At batch 64, seq 512, 6 layers that is 3.2 GB of
-        # PCIe traffic every step — more wall-clock than the arithmetic it feeds.
         flat_mask = None
         if mask is not None:
-            bias_4d = mask.bias(seq_q, seq_k, batch_size=batch)  # [b,1,1,sk] or [1,1,sq,sk]
-            if bias_4d.shape[0] == 1:
-                # Same for every batch element (causal): drop the leading axes and
-                # let broadcasting do the rest.  No copy, no per-layer transfer.
-                bias_flat = bias_4d.reshape(1, bias_4d.shape[2], bias_4d.shape[3])
+            if past_len > 0 and seq_q == 1:
+                # Single new query token at the end of the cache attends to all
+                # past + current keys (no future keys exist).
+                flat_mask = None
+            elif past_len > 0:
+                # Multi-token continuation with cached prefix: query i attends
+                # to keys 0 .. past_len + i.
+                q_pos = np.arange(past_len, past_len + seq_q)[:, np.newaxis]
+                k_pos = np.arange(seq_k)[np.newaxis, :]
+                bias_flat = np.where(k_pos <= q_pos, 0.0, -1e9).astype(np.float32)
+                flat_mask = _PrecomputedMask(bias_flat[np.newaxis, :, :])
             else:
-                # Per-sample (padding mask): genuinely varies, so expand it.
-                bias_flat = np.broadcast_to(
-                    bias_4d, (batch, H, seq_q, seq_k)
-                ).reshape(batch * H, seq_q, seq_k)
-            flat_mask = _PrecomputedMask(bias_flat)
+                bias_4d = mask.bias(seq_q, seq_k, batch_size=batch)
+                if bias_4d.shape[0] == 1:
+                    bias_flat = bias_4d.reshape(1, bias_4d.shape[2], bias_4d.shape[3])
+                else:
+                    bias_flat = np.broadcast_to(
+                        bias_4d, (batch, H, seq_q, seq_k)
+                    ).reshape(batch * H, seq_q, seq_k)
+                flat_mask = _PrecomputedMask(bias_flat)
 
         out_flat, w_flat = self._sdpa(Q_flat, K_flat, V_flat, flat_mask)
         # out_flat: [batch*n_heads, seq_q, d_head]

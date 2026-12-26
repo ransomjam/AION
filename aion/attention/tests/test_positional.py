@@ -93,11 +93,44 @@ class TestLearnedPE(unittest.TestCase):
 
 class TestRotaryPE(unittest.TestCase):
 
-    def test_forward_raises(self):
-        rpe = RotaryPE(d_head=16)
-        x = Tensor(np.zeros((1, 4, 16)))
-        with self.assertRaises(NotImplementedError):
-            rpe(x)
+    def test_output_shape_and_norm_preservation(self):
+        rpe = RotaryPE(d_head=16, max_len=64)
+        rng = np.random.default_rng(7)
+        arr = rng.standard_normal((2, 4, 5, 16)).astype(np.float32)
+        x = Tensor(arr, requires_grad=True)
+        out = rpe(x)
+        self.assertEqual(out.shape, (2, 4, 5, 16))
+        # Rotation preserves L2 norm at every position
+        np.testing.assert_allclose(
+            np.linalg.norm(out.data, axis=-1),
+            np.linalg.norm(arr, axis=-1),
+            atol=1e-5,
+        )
+
+    def test_relative_position_property_and_offset(self):
+        rpe = RotaryPE(d_head=8, max_len=32)
+        rng = np.random.default_rng(11)
+        q = Tensor(rng.standard_normal((1, 6, 8)).astype(np.float32))
+        k = Tensor(rng.standard_normal((1, 6, 8)).astype(np.float32))
+        q_full = rpe(q)
+        # Applying offset=3 to slice [3:6] matches positions [3:6] of full call
+        q_slice = rpe(Tensor(q.data[:, 3:6, :]), offset=3)
+        np.testing.assert_allclose(q_full.data[:, 3:6, :], q_slice.data, atol=1e-6)
+        # Dot product of rotated vectors depends only on relative offset (m - n)
+        v1 = Tensor(np.ones((1, 1, 8), dtype=np.float32))
+        v2 = Tensor(np.arange(1, 9, dtype=np.float32).reshape(1, 1, 8))
+        dot_0_2 = float(np.sum(rpe(v1, offset=0).data * rpe(v2, offset=2).data))
+        dot_5_7 = float(np.sum(rpe(v1, offset=5).data * rpe(v2, offset=7).data))
+        self.assertAlmostEqual(dot_0_2, dot_5_7, places=4)
+
+    def test_grad_flow(self):
+        from aion.nn.ops import t_sum
+        rpe = RotaryPE(d_head=8, max_len=16)
+        x = Tensor(np.ones((1, 3, 8), dtype=np.float32), requires_grad=True)
+        out = rpe(x)
+        t_sum(out).backward()
+        self.assertIsNotNone(x.grad)
+        self.assertEqual(x.grad.shape, (1, 3, 8))
 
     def test_no_parameters(self):
         rpe = RotaryPE(d_head=16)

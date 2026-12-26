@@ -99,6 +99,133 @@ class ServerSmokeTest(unittest.TestCase):
         status, _ = self._post("/api/nope", {})
         self.assertEqual(status, 404)
 
+    def test_inference_sse_streaming_and_evaluation_lab(self):
+        from aion.engine import AionLM, AionLMConfig, AionModelStore
+        from aion.tokenizers.bpe import ByteLevelBPETokenizer, CHAT_SPECIAL_TOKENS
+        from aion.tokenizers.store import TokenizerStore
+        from aion.workspace.store import ProjectStore
+
+        self.assertEqual(self._post("/api/projects/create", {"name": "ChatProj"})[0], 200)
+        self._post("/api/datasets/create", {"project_id": "chatproj", "name": "Notes"})
+        self._post(
+            "/api/datasets/import_text",
+            {
+                "project_id": "chatproj",
+                "dataset_id": "notes",
+                "text": "AION is an independent sovereign AI assistant.\nNever share your MoMo PIN over SMS.",
+                "split": "lines",
+            },
+        )
+
+        # Save a tiny AionLM + chat tokenizer directly into the project
+        project = ProjectStore(Path(self._tmp.name)).open("chatproj")
+        tok = ByteLevelBPETokenizer()
+        res = tok.train(
+            ["AION is an independent sovereign AI assistant. Never share your MoMo PIN."],
+            vocab_size=290,
+            extra_specials=CHAT_SPECIAL_TOKENS,
+        )
+        tok_manifest = TokenizerStore(project.dir("tokenizers")).save(tok, res, name="chat-tok")
+        cfg = AionLMConfig(
+            vocab_size=tok.vocab_size, d_model=32, n_layers=2, n_heads=4,
+            n_kv_heads=2, d_ff=64, max_seq_len=128,
+        )
+        model = AionLM(cfg, seed=7)
+        # Brief 6-step SFT so the smoke model emits real text tokens instead of random specials
+        from aion.chat import ChatTemplate
+        from aion.engine import SFTConfig, SFTTrainer
+        ex = ChatTemplate.encode_sft_example(
+            [
+                {"role": "system", "content": "You are AION."},
+                {"role": "user", "content": "What about MoMo PIN?"},
+                {"role": "assistant", "content": "Never share your MoMo PIN over SMS."},
+            ],
+            tok,
+            max_seq_len=128,
+        )
+        SFTTrainer(
+            model, [ex] * 4, pad_id=tok.pad_id,
+            config=SFTConfig(epochs=6, batch_size=4, learning_rate=1e-2, precision="fp32"),
+        ).train()
+        m_manifest = AionModelStore(project.dir("models")).save(
+            model, name="AION-Smoke", stage="sft", tokenizer_id=tok_manifest["id"]
+        )
+        mid = m_manifest["id"]
+
+        # Verify labs registry shows inference + evaluation active
+        _, labs_raw, _ = self._get("/api/labs")
+        labs_by_id = {l["id"]: l for l in json.loads(labs_raw)["labs"]}
+        self.assertEqual(labs_by_id["inference"]["status"], "active")
+        self.assertEqual(labs_by_id["evaluation"]["status"], "active")
+
+        # List models + create chat session
+        st, models_res = self._post("/api/models/list", {"project_id": "chatproj"})
+        self.assertEqual(st, 200)
+        self.assertEqual(models_res["models"][0]["id"], mid)
+
+        st, sess_res = self._post(
+            "/api/chat/sessions/create",
+            {"project_id": "chatproj", "model_id": mid},
+        )
+        self.assertEqual(st, 200)
+        sid = sess_res["session"]["id"]
+
+        # Hit live SSE /api/chat/stream with RAG enabled
+        req = urllib.request.Request(
+            self._url("/api/chat/stream"),
+            data=json.dumps({
+                "project_id": "chatproj",
+                "session_id": sid,
+                "model_id": mid,
+                "message": "What about MoMo PIN?",
+                "max_new_tokens": 12,
+                "temperature": 0.0,
+                "use_rag": True,
+            }).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertIn("text/event-stream", resp.headers.get("Content-Type", ""))
+            raw_sse = resp.read().decode("utf-8")
+        self.assertIn("event: start", raw_sse)
+        self.assertIn("event: citations", raw_sse)
+        self.assertIn("event: token", raw_sse)
+        self.assertIn("event: done", raw_sse)
+
+        # Feedback + Flywheel export
+        st, fb = self._post(
+            "/api/chat/feedback",
+            {"project_id": "chatproj", "session_id": sid, "message_index": 1, "rating": "up"},
+        )
+        self.assertEqual(st, 200)
+        st, fly = self._post("/api/chat/flywheel/export", {"project_id": "chatproj"})
+        self.assertEqual(st, 200)
+        self.assertEqual(fly["sft_count"], 1)
+
+        # Evaluation Lab: dataset eval + side-by-side compare
+        st, ev = self._post(
+            "/api/eval/run",
+            {"project_id": "chatproj", "model_id": mid, "dataset_id": "notes", "max_chunks": 2},
+        )
+        self.assertEqual(st, 200)
+        self.assertGreater(ev["evaluation"]["bits_per_char"], 0.0)
+
+        st, cmp_res = self._post(
+            "/api/eval/compare",
+            {
+                "project_id": "chatproj",
+                "model_a_id": mid,
+                "model_b_id": mid,
+                "prompt": "Hello AION",
+                "max_new_tokens": 8,
+            },
+        )
+        self.assertEqual(st, 200)
+        self.assertIn("a", cmp_res)
+        self.assertIn("b", cmp_res)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -19,12 +19,12 @@ AttentionVisualizer     — pure analysis tool; produces JSON-serializable data
 
 from .mask import AttentionMask, CausalMask, PaddingMask
 from .positional import LearnedPE, RotaryPE, SinusoidalPE
-from .attention import MultiHeadAttention, ScaledDotProductAttention
+from .attention import KVCache, MultiHeadAttention, ScaledDotProductAttention
 from .visualizer import AttentionVisualizer
 
 __all__ = [
     "AttentionMask", "CausalMask", "PaddingMask",
     "SinusoidalPE", "LearnedPE", "RotaryPE",
-    "ScaledDotProductAttention", "MultiHeadAttention",
+    "KVCache", "ScaledDotProductAttention", "MultiHeadAttention",
     "AttentionVisualizer",
 ]

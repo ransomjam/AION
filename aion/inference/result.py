@@ -13,7 +13,7 @@ GenerationResult
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 
 
 @dataclass
@@ -59,6 +59,9 @@ class GenerationMetrics:
     mean_entropy: float
     mean_top1_prob: float
     stopped_by: str              # "max_new_tokens" | "stop_sequence" | "eos" | "max_context"
+
+    def to_dict(self) -> dict:
+        return asdict(self)
 
 
 @dataclass

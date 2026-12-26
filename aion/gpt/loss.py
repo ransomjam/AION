@@ -30,9 +30,10 @@ class CausalLanguageModelLoss(Module):
     Scalar ``Tensor`` — mean cross-entropy over all (batch × seq) positions.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, ignore_index: int | None = None) -> None:
         super().__init__()
-        self._ce = CrossEntropyLoss()
+        self.ignore_index = ignore_index
+        self._ce = CrossEntropyLoss(ignore_index=ignore_index)
 
     def forward(self, logits: Tensor, targets) -> Tensor:  # type: ignore[override]
         targets = np.asarray(targets, dtype=np.intp)

@@ -231,3 +231,61 @@ class Adam(Optimizer):
             v_hat = v / (1.0 - self.beta2 ** self._t)
 
             p.data -= self.lr * m_hat / (xp.sqrt(v_hat) + self.eps)
+
+
+class AdamW(Adam):
+    """AdamW optimiser with decoupled weight decay (Loshchilov & Hutter, 2019).
+
+    Applies weight decay directly to parameters (excluding 1-D parameters such
+    as biases and normalization scales by default) rather than coupling it
+    into the adaptive gradient moments.
+    """
+
+    def __init__(
+        self,
+        parameters: list[Parameter],
+        lr: float = 3e-4,
+        beta1: float = 0.9,
+        beta2: float = 0.95,
+        eps: float = 1e-8,
+        weight_decay: float = 0.01,
+        decay_1d: bool = False,
+    ) -> None:
+        super().__init__(parameters, lr=lr, beta1=beta1, beta2=beta2, eps=eps)
+        self.weight_decay = weight_decay
+        self.decay_1d = decay_1d
+
+    def state_dict(self) -> dict:
+        d = super().state_dict()
+        d["type"] = "adamw"
+        d["weight_decay"] = self.weight_decay
+        d["decay_1d"] = self.decay_1d
+        return d
+
+    def load_state_dict(self, scalars: dict, arrays: dict) -> None:
+        super().load_state_dict(scalars, arrays)
+        self.weight_decay = float(scalars.get("weight_decay", self.weight_decay))
+        self.decay_1d = bool(scalars.get("decay_1d", self.decay_1d))
+
+    def step(self) -> None:
+        self._t += 1
+        for p in self.parameters:
+            if not p.requires_grad or p.grad is None:
+                continue
+            pid = id(p)
+            if self.weight_decay != 0.0 and (self.decay_1d or p.data.ndim >= 2):
+                p.data -= self.lr * self.weight_decay * p.data
+
+            m = self._m.get(pid, xp.zeros_like(p.data))
+            v = self._v.get(pid, xp.zeros_like(p.data))
+
+            m = self.beta1 * m + (1.0 - self.beta1) * p.grad
+            v = self.beta2 * v + (1.0 - self.beta2) * (p.grad ** 2)
+
+            self._m[pid] = m
+            self._v[pid] = v
+
+            m_hat = m / (1.0 - self.beta1 ** self._t)
+            v_hat = v / (1.0 - self.beta2 ** self._t)
+
+            p.data -= self.lr * m_hat / (xp.sqrt(v_hat) + self.eps)

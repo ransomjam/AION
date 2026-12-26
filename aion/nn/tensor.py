@@ -47,11 +47,35 @@ the graph is already there and the graph machinery itself is unchanged.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import threading
 from typing import Callable
 import numpy as np
 
 from aion import backend
 from aion.backend import xp
+
+_GRAD_STATE = threading.local()
+
+
+def is_grad_enabled() -> bool:
+    """Return True if autograd graph construction is enabled on this thread."""
+    return getattr(_GRAD_STATE, "enabled", True)
+
+
+@contextmanager
+def no_grad():
+    """Disable autograd graph construction within the context block.
+
+    Used during inference and validation to avoid allocating backward closures
+    and retaining intermediate activations.
+    """
+    prev = is_grad_enabled()
+    _GRAD_STATE.enabled = False
+    try:
+        yield
+    finally:
+        _GRAD_STATE.enabled = prev
 
 
 # ── Default compute dtype ─────────────────────────────────────────────────────

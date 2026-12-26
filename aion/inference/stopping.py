@@ -75,6 +75,21 @@ class EosTokenCriteria(StoppingCriteria):
         return last_token_id == self.eos_token_id
 
 
+class StopTokenIdsCriteria(StoppingCriteria):
+    """Stop when any token id in ``stop_token_ids`` is produced (e.g. ``<|eot|>``)."""
+
+    def __init__(self, stop_token_ids: list[int]) -> None:
+        self.stop_token_ids = set(stop_token_ids)
+
+    def should_stop(
+        self,
+        generated_ids: list[int],
+        last_token_id: int,
+        decoded_so_far: str,
+    ) -> bool:
+        return last_token_id in self.stop_token_ids
+
+
 class StopSequenceCriteria(StoppingCriteria):
     """Stop when any stop string appears as a suffix of the decoded output."""
 

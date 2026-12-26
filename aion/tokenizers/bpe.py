@@ -29,20 +29,35 @@ iteration.  An incremental index is a documented future optimization.
 
 from __future__ import annotations
 
+import heapq
 import json
 import re
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterable
 from pathlib import Path
 
 from .base import MergeStep, Tokenizer, TrainingResult
 
-__all__ = ["ByteLevelBPETokenizer"]
+__all__ = ["ByteLevelBPETokenizer", "CHAT_SPECIAL_TOKENS"]
 
 # ── Special tokens (fixed ids 0-3) ────────────────────────────────────────────
 _SPECIALS = ("<pad>", "<unk>", "<bos>", "<eos>")
 _PAD, _UNK, _BOS, _EOS = _SPECIALS
+
+# Canonical AION chat, reasoning, and tool-use special tokens.
+CHAT_SPECIAL_TOKENS: tuple[str, ...] = (
+    "<|system|>",
+    "<|user|>",
+    "<|assistant|>",
+    "<|eot|>",
+    "<|think|>",
+    "<|/think|>",
+    "<|tool|>",
+    "<|/tool|>",
+    "<|tool_result|>",
+    "<|/tool_result|>",
+)
 
 # ── Lossless pre-tokenizer ────────────────────────────────────────────────────
 # BPE only ever merges symbols WITHIN a pre-token, never across pre-token
@@ -160,7 +175,11 @@ def _corpus_token_count(word_freq: dict[tuple, int]) -> int:
 # ── Tokenizer ─────────────────────────────────────────────────────────────────
 
 class ByteLevelBPETokenizer(Tokenizer):
-    """Byte-Level BPE tokenizer trained from first principles."""
+    """Byte-Level BPE tokenizer trained from first principles.
+
+    Supports atomic special tokens (including AION chat/reasoning/tool tokens)
+    and an incremental pair-frequency heap for fast vocabulary training.
+    """
 
     algorithm = "bpe-byte-v1"
 
@@ -169,6 +188,39 @@ class ByteLevelBPETokenizer(Tokenizer):
         self._vocab: list[str] = []                        # index = id
         self._token_to_id: dict[str, int] = {}
         self._merge_rank: dict[tuple[str, str], int] = {}  # pair -> rank (for encode)
+        self._special_tokens: list[str] = list(_SPECIALS)
+        self._special_re: re.Pattern | None = None
+        self._encode_cache: dict[str, list[int]] = {}
+
+    def _rebuild_special_regex(self) -> None:
+        if not self._special_tokens:
+            self._special_re = None
+            return
+        # Longest-first ensures overlapping tokens match greedily.
+        ordered = sorted(set(self._special_tokens), key=len, reverse=True)
+        pattern = "(" + "|".join(re.escape(tok) for tok in ordered) + ")"
+        self._special_re = re.compile(pattern)
+
+    def add_special_tokens(self, tokens: Iterable[str]) -> list[int]:
+        """Register additional atomic special tokens at the end of the vocab."""
+        ids: list[int] = []
+        changed = False
+        for tok in tokens:
+            if not isinstance(tok, str) or not tok:
+                raise ValueError(f"special token must be a non-empty string, got {tok!r}")
+            if tok not in self._token_to_id:
+                tid = len(self._vocab)
+                self._vocab.append(tok)
+                self._token_to_id[tok] = tid
+                changed = True
+            if tok not in self._special_tokens:
+                self._special_tokens.append(tok)
+                changed = True
+            ids.append(self._token_to_id[tok])
+        if changed:
+            self._rebuild_special_regex()
+            self._encode_cache.clear()
+        return ids
 
     # ── Training ──────────────────────────────────────────────────────────────
 
@@ -179,22 +231,45 @@ class ByteLevelBPETokenizer(Tokenizer):
         vocab_size: int,
         progress_fn=None,
         dataset_fingerprint: str = "",
+        extra_specials: Iterable[str] | None = None,
         **kwargs,
     ) -> TrainingResult:
-        """Train BPE on ``corpus`` until ``vocab_size`` is reached."""
-        if vocab_size < len(_SPECIALS) + 256:
+        """Train BPE on ``corpus`` until ``vocab_size`` is reached.
+
+        Uses an incremental inverted index + max-heap over adjacent pairs so
+        each merge only updates words containing the chosen pair.
+        """
+        specials: list[str] = list(_SPECIALS)
+        if extra_specials:
+            for tok in extra_specials:
+                if tok not in specials:
+                    specials.append(tok)
+
+        base_vocab_size = len(specials) + 256
+        if vocab_size < base_vocab_size:
             raise ValueError(
-                f"vocab_size must be >= {len(_SPECIALS) + 256} "
-                f"(4 specials + 256 base bytes); got {vocab_size}"
+                f"vocab_size must be >= {base_vocab_size} "
+                f"({len(specials)} specials + 256 base bytes); got {vocab_size}"
             )
 
         t0 = time.monotonic()
 
         # ── 1. Build word frequency table ─────────────────────────────────────
+        # Strip any special tokens from corpus text before counting pre-tokens
+        # so merges never learn fragments of chat control tags.
+        special_split_re = None
+        if extra_specials:
+            ordered = sorted(set(specials), key=len, reverse=True)
+            special_split_re = re.compile("|".join(re.escape(t) for t in ordered))
+
         raw_freq: Counter = Counter()
         for doc in corpus:
-            for word in _pretokenize(doc):
-                raw_freq[word] += 1
+            chunks = special_split_re.split(doc) if special_split_re else [doc]
+            for chunk in chunks:
+                if not chunk:
+                    continue
+                for word in _pretokenize(chunk):
+                    raw_freq[word] += 1
 
         # Fail early on an empty corpus rather than emitting a degenerate
         # tokenizer that has learned no merges.
@@ -204,40 +279,124 @@ class ByteLevelBPETokenizer(Tokenizer):
                 "Prepare a non-empty dataset before training the tokenizer."
             )
 
-        # Represent each word as a byte-symbol tuple
-        word_freq: dict[tuple, int] = {
-            _word_to_bytes(word): freq for word, freq in raw_freq.items()
-        }
+        # Indexed word table for incremental pair updates
+        words: list[list[str]] = []
+        freqs: list[int] = []
+        base_tokens = 0
+        for word, freq in raw_freq.items():
+            syms = list(_word_to_bytes(word))
+            words.append(syms)
+            freqs.append(freq)
+            base_tokens += len(syms) * freq
 
-        # ── 2. Base vocabulary ────────────────────────────────────────────────
-        vocab: list[str] = list(_SPECIALS) + [_BYTE_ENC[b] for b in range(256)]
+        # ── 2. Base vocabulary & initial pair index ───────────────────────────
+        vocab: list[str] = list(specials) + [_BYTE_ENC[b] for b in range(256)]
         merges: list[tuple[str, str]] = []
+
+        pair_counts: dict[tuple[str, str], int] = defaultdict(int)
+        pair_to_words: dict[tuple[str, str], set[int]] = defaultdict(set)
+        for wi, syms in enumerate(words):
+            f = freqs[wi]
+            for j in range(len(syms) - 1):
+                p = (syms[j], syms[j + 1])
+                pair_counts[p] += f
+                pair_to_words[p].add(wi)
+
+        def _heap_key(p: tuple[str, str], count: int):
+            k0 = ord(p[0][0]) if p[0] else 0
+            k1 = ord(p[1][0]) if p[1] else 0
+            return (-count, k0, k1, p[0], p[1])
+
+        heap: list[tuple] = [_heap_key(p, c) for p, c in pair_counts.items() if c > 0]
+        heapq.heapify(heap)
 
         n_merges_target = vocab_size - len(vocab)
         merge_history: list[MergeStep] = []
+        corpus_tokens = base_tokens
 
         def _progress(done: int, total: int, msg: str = "") -> None:
             if progress_fn:
                 progress_fn(done / total if total else 1.0, msg)
 
-        # ── 3. BPE merge loop ─────────────────────────────────────────────────
+        # ── 3. Incremental BPE merge loop ─────────────────────────────────────
         for rank in range(n_merges_target):
-            counts = _count_pairs(word_freq)
-            pair = _best_pair(counts)
+            pair = None
+            pair_freq = 0
+            while heap:
+                neg_c, _, _, p0, p1 = heapq.heappop(heap)
+                cand = (p0, p1)
+                cur = pair_counts.get(cand, 0)
+                if cur > 0 and cur == -neg_c:
+                    pair = cand
+                    pair_freq = cur
+                    break
             if pair is None:
                 break
 
-            new_token = pair[0] + pair[1]
-            word_freq = _merge_pair(word_freq, pair, new_token)
+            a, b = pair
+            new_token = a + b
+            affected = pair_to_words.pop(pair, None)
+            dirty: set[tuple[str, str]] = set()
+
+            if affected:
+                for wi in list(affected):
+                    syms = words[wi]
+                    n = len(syms)
+                    if n < 2:
+                        continue
+                    # Quick scan to confirm (a, b) still exists in this word
+                    has_pair = False
+                    for j in range(n - 1):
+                        if syms[j] == a and syms[j + 1] == b:
+                            has_pair = True
+                            break
+                    if not has_pair:
+                        continue
+
+                    f = freqs[wi]
+                    # Remove old adjacent pairs
+                    for j in range(n - 1):
+                        old_p = (syms[j], syms[j + 1])
+                        pair_counts[old_p] -= f
+                        dirty.add(old_p)
+
+                    # Apply merge left-to-right
+                    merged: list[str] = []
+                    i = 0
+                    while i < n:
+                        if i < n - 1 and syms[i] == a and syms[i + 1] == b:
+                            merged.append(new_token)
+                            i += 2
+                        else:
+                            merged.append(syms[i])
+                            i += 1
+                    corpus_tokens -= (n - len(merged)) * f
+                    words[wi] = merged
+
+                    # Add new adjacent pairs
+                    for j in range(len(merged) - 1):
+                        new_p = (merged[j], merged[j + 1])
+                        pair_counts[new_p] += f
+                        pair_to_words[new_p].add(wi)
+                        dirty.add(new_p)
+
+            pair_counts.pop(pair, None)
+            for dp in dirty:
+                c = pair_counts.get(dp, 0)
+                if c > 0:
+                    heapq.heappush(heap, _heap_key(dp, c))
+                else:
+                    pair_counts.pop(dp, None)
+                    pair_to_words.pop(dp, None)
+
             merges.append(pair)
             vocab.append(new_token)
 
-            corpus_tokens = _corpus_token_count(word_freq)
             merge_history.append(MergeStep(
                 rank=rank,
                 pair=pair,
                 new_token=new_token,
-                pair_freq=counts[pair],
+                pair_freq=pair_freq,
                 vocab_size=len(vocab),
                 corpus_tokens=corpus_tokens,
             ))
@@ -252,19 +411,19 @@ class ByteLevelBPETokenizer(Tokenizer):
         self._vocab = vocab
         self._token_to_id = {tok: i for i, tok in enumerate(vocab)}
         self._merge_rank = {pair: rank for rank, pair in enumerate(merges)}
+        self._special_tokens = list(specials)
+        self._rebuild_special_regex()
+        self._encode_cache.clear()
 
         # ── 5. Compute metrics ────────────────────────────────────────────────
-        base_tokens = _corpus_token_count(
-            {_word_to_bytes(w): f for w, f in raw_freq.items()}
-        )
-        final_tokens = _corpus_token_count(word_freq)
+        final_tokens = corpus_tokens
         compression = round(base_tokens / final_tokens, 4) if final_tokens else 1.0
 
         total_words = sum(raw_freq.values())
         avg_tokens_per_word = round(final_tokens / total_words, 4) if total_words else 0.0
 
         metrics = {
-            "base_vocab_size": len(_SPECIALS) + 256,
+            "base_vocab_size": base_vocab_size,
             "final_vocab_size": len(vocab),
             "merge_count": len(merges),
             "compression_ratio": compression,
@@ -278,43 +437,86 @@ class ByteLevelBPETokenizer(Tokenizer):
 
     # ── Encoding ──────────────────────────────────────────────────────────────
 
-    def encode(self, text: str) -> list[int]:
-        """Encode ``text`` to token ids using the learned merge rules."""
+    def _encode_word(self, word: str, unk_id: int) -> list[int]:
+        cached = self._encode_cache.get(word)
+        if cached is not None:
+            return cached
+        symbols = list(_word_to_bytes(word))
+        merge_rank = self._merge_rank
+        max_rank = len(merge_rank)
+        while len(symbols) > 1:
+            best_rank = max_rank
+            best_i = -1
+            for i in range(len(symbols) - 1):
+                r = merge_rank.get((symbols[i], symbols[i + 1]), max_rank)
+                if r < best_rank:
+                    best_rank = r
+                    best_i = i
+            if best_i == -1:
+                break
+            new_tok = symbols[best_i] + symbols[best_i + 1]
+            symbols = symbols[:best_i] + [new_tok] + symbols[best_i + 2:]
+        out = [self._token_to_id.get(s, unk_id) for s in symbols]
+        if len(self._encode_cache) < 50_000:
+            self._encode_cache[word] = out
+        return out
+
+    def encode(self, text: str, *, allow_special: bool = True) -> list[int]:
+        """Encode ``text`` to token ids using learned merges and atomic specials."""
+        if not text:
+            return []
         unk_id = self._token_to_id.get(_UNK, 1)
         ids: list[int] = []
+
+        if allow_special and self._special_re is not None:
+            chunks = self._special_re.split(text)
+            special_set = set(self._special_tokens)
+            for chunk in chunks:
+                if not chunk:
+                    continue
+                if chunk in special_set and chunk in self._token_to_id:
+                    ids.append(self._token_to_id[chunk])
+                else:
+                    for word in _pretokenize(chunk):
+                        ids.extend(self._encode_word(word, unk_id))
+            return ids
+
         for word in _pretokenize(text):
-            symbols = list(_word_to_bytes(word))
-            # Apply merges greedily in rank order
-            while len(symbols) > 1:
-                # Find the lowest-rank (earliest-learned) adjacent pair
-                best_rank = len(self._merge_rank)
-                best_i = -1
-                for i in range(len(symbols) - 1):
-                    pair = (symbols[i], symbols[i + 1])
-                    r = self._merge_rank.get(pair, len(self._merge_rank))
-                    if r < best_rank:
-                        best_rank = r
-                        best_i = i
-                if best_i == -1:
-                    break
-                new_tok = symbols[best_i] + symbols[best_i + 1]
-                symbols = symbols[:best_i] + [new_tok] + symbols[best_i + 2:]
-            ids.extend(self._token_to_id.get(s, unk_id) for s in symbols)
+            ids.extend(self._encode_word(word, unk_id))
         return ids
 
-    def decode(self, ids: list[int]) -> str:
+    def decode(self, ids: list[int], *, skip_special_tokens: bool = True) -> str:
         """Decode token ids back to a string."""
-        special_ids = {self._token_to_id[s] for s in _SPECIALS if s in self._token_to_id}
-        symbols: list[str] = []
+        special_ids = {
+            self._token_to_id[s]
+            for s in self._special_tokens
+            if s in self._token_to_id
+        }
+        if skip_special_tokens:
+            symbols: list[str] = []
+            for i in ids:
+                if not (0 <= i < len(self._vocab)) or i in special_ids:
+                    continue
+                for ch in self._vocab[i]:
+                    symbols.append(ch)
+            return _symbols_to_str(tuple(symbols))
+
+        parts: list[str] = []
+        buf: list[str] = []
         for i in ids:
-            if not (0 <= i < len(self._vocab)) or i in special_ids:
+            if not (0 <= i < len(self._vocab)):
                 continue
-            # A merged token is a concatenation of byte symbols; each byte
-            # symbol is exactly one character in the _BYTE_ENC space.
-            # Decompose by iterating characters — each char is one byte symbol.
-            for ch in self._vocab[i]:
-                symbols.append(ch)
-        return _symbols_to_str(tuple(symbols))
+            if i in special_ids:
+                if buf:
+                    parts.append(_symbols_to_str(tuple(buf)))
+                    buf.clear()
+                parts.append(self._vocab[i])
+            else:
+                for ch in self._vocab[i]:
+                    buf.append(ch)
+        if buf:
+            parts.append(_symbols_to_str(tuple(buf)))
+        return "".join(parts)
 
     # ── Persistence ───────────────────────────────────────────────────────────
 
@@ -336,6 +538,7 @@ class ByteLevelBPETokenizer(Tokenizer):
             "version": 1,
             "algorithm": self.algorithm,
             "tokens": self._vocab,
+            "special_tokens": self._special_tokens,
         }
         (directory / "vocabulary.json").write_text(
             json.dumps(vocab_payload, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -353,6 +556,8 @@ class ByteLevelBPETokenizer(Tokenizer):
         tok._vocab = vocab_data["tokens"]
         tok._token_to_id = {t: i for i, t in enumerate(tok._vocab)}
         tok._merge_rank = {tuple(pair): rank for rank, pair in enumerate(tok._merges)}
+        tok._special_tokens = list(vocab_data.get("special_tokens", _SPECIALS))
+        tok._rebuild_special_regex()
         return tok
 
     # ── Introspection ─────────────────────────────────────────────────────────
@@ -361,10 +566,22 @@ class ByteLevelBPETokenizer(Tokenizer):
     def vocab_size(self) -> int:
         return len(self._vocab)
 
+    @property
+    def special_tokens(self) -> tuple[str, ...]:
+        return tuple(self._special_tokens)
+
+    def token_to_id(self, token: str) -> int | None:
+        return self._token_to_id.get(token)
+
+    def id_to_token(self, token_id: int) -> str | None:
+        if 0 <= token_id < len(self._vocab):
+            return self._vocab[token_id]
+        return None
+
     # ── special token ids ─────────────────────────────────────────────────────
-    # The four specials occupy fixed ids 0-3 (see ``_SPECIALS``).  Resolve them
-    # through ``_token_to_id`` so the ids stay correct even if the layout ever
-    # changes, with the fixed positions as the fallback before training.
+    # The four core specials occupy fixed ids 0-3 (see ``_SPECIALS``).  Resolve
+    # them through ``_token_to_id`` so the ids stay correct even if the layout
+    # ever changes, with the fixed positions as the fallback before training.
 
     @property
     def pad_id(self) -> int:
@@ -381,3 +598,7 @@ class ByteLevelBPETokenizer(Tokenizer):
     @property
     def eos_id(self) -> int:
         return self._token_to_id.get(_EOS, 3)
+
+    @property
+    def eot_id(self) -> int:
+        return self._token_to_id.get("<|eot|>", self.eos_id)

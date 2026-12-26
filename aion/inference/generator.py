@@ -32,10 +32,15 @@ injected directly via the constructor.
 
 from __future__ import annotations
 
+import inspect
 import math
 import time
 
 import numpy as np
+
+from aion import backend
+from aion.attention.attention import KVCache
+from aion.nn.tensor import no_grad
 
 from .config import GenerationConfig
 from .processors import (
@@ -51,6 +56,7 @@ from .stopping import (
     EosTokenCriteria,
     MaxNewTokensCriteria,
     StopSequenceCriteria,
+    StopTokenIdsCriteria,
     StoppingCriteriaList,
 )
 from .streaming import StreamingCallback
@@ -89,9 +95,23 @@ def _build_stopping(cfg: GenerationConfig, eos_id: int | None) -> StoppingCriter
     sl.append(MaxNewTokensCriteria(cfg.max_new_tokens))
     if cfg.stop_on_eos and eos_id is not None:
         sl.append(EosTokenCriteria(eos_id))
+    if cfg.stop_token_ids:
+        sl.append(StopTokenIdsCriteria(cfg.stop_token_ids))
     if cfg.stop_sequences:
         sl.append(StopSequenceCriteria(cfg.stop_sequences))
     return sl
+
+
+def _supports_kv_cache(model) -> bool:
+    """Return True if ``model.forward`` accepts a ``kv_cache`` keyword argument."""
+    fwd = getattr(model, "forward", None)
+    if fwd is None:
+        return False
+    try:
+        sig = inspect.signature(fwd)
+        return "kv_cache" in sig.parameters
+    except (TypeError, ValueError):
+        return False
 
 
 class Generator:
@@ -189,83 +209,102 @@ class Generator:
         stopped_by = "max_new_tokens"
         t_start = time.monotonic()
 
-        for step_idx in range(config.max_new_tokens):
-            t_step = time.monotonic()
+        model_max_seq = getattr(getattr(self.model, "cfg", None), "max_seq_len", config.max_context_len)
+        effective_max_ctx = min(config.max_context_len, model_max_seq)
+        use_cache = config.use_kv_cache and _supports_kv_cache(self.model)
+        kv_cache = KVCache() if use_cache else None
+        next_input = context
 
-            # Forward pass — no gradient needed
-            logits_tensor, _ = self.model(context)
-            logits_np = logits_tensor.data[0, -1, :].copy()  # [vocab_size]
+        with no_grad():
+            for step_idx in range(config.max_new_tokens):
+                if callback is not None and callback.should_stop():
+                    stopped_by = "cancelled"
+                    break
 
-            # Logits processing
-            logits_np = processors(logits_np, generated_ids)
+                t_step = time.monotonic()
 
-            # Sampling
-            token_id, probs = sampler.sample(logits_np)
-
-            # Decode token
-            try:
-                token_str = self.tokenizer.decode([token_id])
-            except Exception:
-                token_str = f"<{token_id}>"
-
-            # Top-N candidates
-            top_n = min(config.top_candidates, len(probs))
-            top_idx = np.argpartition(probs, -top_n)[-top_n:]
-            top_idx = top_idx[np.argsort(probs[top_idx])[::-1]]
-            candidates = []
-            for tid in top_idx:
-                try:
-                    tstr = self.tokenizer.decode([int(tid)])
-                except Exception:
-                    tstr = f"<{int(tid)}>"
-                candidates.append({
-                    "token_id": int(tid),
-                    "token_str": tstr,
-                    "prob": round(float(probs[tid]), 8),
-                })
-
-            elapsed_ms = (time.monotonic() - t_step) * 1000.0
-            step_record = TokenStep(
-                step=step_idx,
-                token_id=token_id,
-                token_str=token_str,
-                prob=round(float(probs[token_id]), 8),
-                entropy=round(_entropy(probs), 6),
-                top_candidates=candidates,
-                elapsed_ms=round(elapsed_ms, 3),
-            )
-            steps.append(step_record)
-            generated_ids.append(token_id)
-
-            # Streaming callback
-            if callback is not None:
-                callback.on_token(token_id, token_str, step_record)
-
-            # Decode generated so far for stop-sequence checking
-            try:
-                decoded_so_far = self.tokenizer.decode(generated_ids)
-            except Exception:
-                decoded_so_far = ""
-
-            # Stopping criteria
-            if stopping(generated_ids, token_id, decoded_so_far):
-                if config.stop_on_eos and token_id == self.eos_token_id:
-                    stopped_by = "eos"
-                elif config.stop_sequences and any(
-                    decoded_so_far.endswith(s) for s in config.stop_sequences
-                ):
-                    stopped_by = "stop_sequence"
+                # Forward pass — no gradient graph constructed
+                if kv_cache is not None:
+                    logits_tensor, _ = self.model(next_input, kv_cache=kv_cache)
                 else:
-                    stopped_by = "max_new_tokens"
-                break
+                    logits_tensor, _ = self.model(context)
+                logits_np = np.asarray(backend.to_host(logits_tensor.data[0, -1, :]), dtype=np.float64).copy()
 
-            # Append to context and apply sliding window
-            context = np.concatenate(
-                [context, np.array([[token_id]], dtype=np.int32)], axis=1
-            )
-            if context.shape[1] > config.max_context_len:
-                context = context[:, -config.max_context_len:]
-                stopped_by = "max_context"
+                # Logits processing
+                logits_np = processors(logits_np, generated_ids)
+
+                # Sampling
+                token_id, probs = sampler.sample(logits_np)
+
+                # Decode token
+                try:
+                    token_str = self.tokenizer.decode([token_id])
+                except Exception:
+                    token_str = f"<{token_id}>"
+
+                # Top-N candidates
+                top_n = min(config.top_candidates, len(probs))
+                top_idx = np.argpartition(probs, -top_n)[-top_n:]
+                top_idx = top_idx[np.argsort(probs[top_idx])[::-1]]
+                candidates = []
+                for tid in top_idx:
+                    try:
+                        tstr = self.tokenizer.decode([int(tid)])
+                    except Exception:
+                        tstr = f"<{int(tid)}>"
+                    candidates.append({
+                        "token_id": int(tid),
+                        "token_str": tstr,
+                        "prob": round(float(probs[tid]), 8),
+                    })
+
+                elapsed_ms = (time.monotonic() - t_step) * 1000.0
+                step_record = TokenStep(
+                    step=step_idx,
+                    token_id=token_id,
+                    token_str=token_str,
+                    prob=round(float(probs[token_id]), 8),
+                    entropy=round(_entropy(probs), 6),
+                    top_candidates=candidates,
+                    elapsed_ms=round(elapsed_ms, 3),
+                )
+                steps.append(step_record)
+                generated_ids.append(token_id)
+
+                # Streaming callback
+                if callback is not None:
+                    callback.on_token(token_id, token_str, step_record)
+
+                # Decode generated so far for stop-sequence checking
+                try:
+                    decoded_so_far = self.tokenizer.decode(generated_ids)
+                except Exception:
+                    decoded_so_far = ""
+
+                # Stopping criteria
+                if stopping(generated_ids, token_id, decoded_so_far):
+                    if config.stop_on_eos and token_id == self.eos_token_id:
+                        stopped_by = "eos"
+                    elif config.stop_token_ids and token_id in config.stop_token_ids:
+                        stopped_by = "stop_token"
+                    elif config.stop_sequences and any(
+                        decoded_so_far.endswith(s) for s in config.stop_sequences
+                    ):
+                        stopped_by = "stop_sequence"
+                    else:
+                        stopped_by = "max_new_tokens"
+                    break
+
+                # Append to context and apply sliding window if needed
+                next_tok_arr = np.array([[token_id]], dtype=np.int32)
+                context = np.concatenate([context, next_tok_arr], axis=1)
+                if context.shape[1] > effective_max_ctx:
+                    context = context[:, -effective_max_ctx:]
+                    # Sliding window shifts positions; disable KV cache for remainder
+                    kv_cache = None
+                    stopped_by = "max_context"
+                else:
+                    next_input = next_tok_arr
 
         # ── assemble result ───────────────────────────────────────────────────
         generation_time = time.monotonic() - t_start

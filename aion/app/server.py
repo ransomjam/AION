@@ -14,11 +14,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 
+from aion.chat.sessions import SessionNotFound
 from aion.datasets.store import DatasetExists, DatasetNotFound
+from aion.engine.store import AionModelNotFound
+from aion.gpt.store import GPTNotFound
 from aion.workspace.store import ProjectExists, ProjectNotFound
 from aion.tokenizers.store import TokenizerNotFound
 from aion.embeddings.store import EmbeddingNotFound
-from . import api
+from . import api, runtime
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAX_BODY_BYTES = 8 * 1024 * 1024
@@ -97,6 +100,61 @@ POST_ROUTES = {
         n=int(b.get("n", 10))),
     "/api/embeddings/pca": lambda b: api.project_embedding_pca(
         b["project_id"], b["embedding_id"], n=int(b.get("n", 200))),
+    # models (unified aion-lm-v1 + gpt-v1)
+    "/api/models/list": lambda b: api.list_models(b["project_id"]),
+    "/api/models/get": lambda b: api.get_model(b["project_id"], b["model_id"]),
+    "/api/models/delete": lambda b: api.delete_model(b["project_id"], b["model_id"]),
+    # chat sessions & inference
+    "/api/chat/sessions/list": lambda b: api.list_sessions(b["project_id"]),
+    "/api/chat/sessions/create": lambda b: api.create_session(
+        b["project_id"],
+        title=b.get("title", "New chat"),
+        model_id=b.get("model_id", ""),
+        system_prompt=b.get("system_prompt"),
+    ),
+    "/api/chat/sessions/get": lambda b: api.get_session(b["project_id"], b["session_id"]),
+    "/api/chat/sessions/update": lambda b: api.update_session(
+        b["project_id"], b["session_id"],
+        title=b.get("title"),
+        model_id=b.get("model_id"),
+        system_prompt=b.get("system_prompt"),
+    ),
+    "/api/chat/sessions/delete": lambda b: api.delete_session(b["project_id"], b["session_id"]),
+    "/api/chat/sessions/clear": lambda b: api.clear_session(b["project_id"], b["session_id"]),
+    "/api/chat/feedback": lambda b: api.set_message_feedback(
+        b["project_id"], b["session_id"], b["message_index"], b.get("rating"),
+        ideal_reply=b.get("ideal_reply"),
+    ),
+    "/api/chat/flywheel/export": lambda b: api.export_flywheel(b["project_id"]),
+    "/api/chat/tools": lambda b: api.list_tools(b["project_id"]),
+    "/api/chat/complete": lambda b: api.chat_complete(
+        b["project_id"], b["session_id"], b["model_id"], b.get("message", ""),
+        temperature=b.get("temperature", 0.7),
+        top_p=b.get("top_p", 0.9),
+        top_k=b.get("top_k", 40),
+        repetition_penalty=b.get("repetition_penalty", 1.12),
+        max_new_tokens=b.get("max_new_tokens", 256),
+        strategy=b.get("strategy"),
+        system_prompt=b.get("system_prompt"),
+        use_rag=b.get("use_rag", False),
+        use_tools=b.get("use_tools", False),
+        enable_thinking=b.get("enable_thinking", False),
+        seed=b.get("seed"),
+    ),
+    "/api/chat/stop": lambda b: api.stop_generation(b.get("request_id", "")),
+    # evaluation lab
+    "/api/eval/run": lambda b: api.evaluate_model(
+        b["project_id"], b["model_id"], b["dataset_id"],
+        max_chunks=b.get("max_chunks", 32),
+        sample_prompts=b.get("sample_prompts"),
+    ),
+    "/api/eval/list": lambda b: api.list_evaluations(b["project_id"]),
+    "/api/eval/compare": lambda b: api.compare_models(
+        b["project_id"], b["model_a_id"], b["model_b_id"], b.get("prompt", ""),
+        system_prompt=b.get("system_prompt"),
+        max_new_tokens=b.get("max_new_tokens", 128),
+        temperature=b.get("temperature", 0.0),
+    ),
 }
 
 
@@ -118,22 +176,99 @@ class AionHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
+        if path == "/api/chat/stream":
+            self._handle_chat_stream()
+            return
         handler = POST_ROUTES.get(path)
         if handler is None:
             self._send_json(404, {"error": f"no such endpoint: {path}"})
             return
         try:
             result = handler(self._read_json())
-        except (ProjectNotFound, DatasetNotFound, TokenizerNotFound, EmbeddingNotFound, KeyError) as exc:
+        except (
+            ProjectNotFound, DatasetNotFound, TokenizerNotFound, EmbeddingNotFound,
+            SessionNotFound, AionModelNotFound, GPTNotFound, KeyError,
+        ) as exc:
             self._send_json(404, {"error": str(exc)})
         except (ProjectExists, DatasetExists) as exc:
             self._send_json(409, {"error": str(exc)})
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, IndexError) as exc:
             self._send_json(400, {"error": str(exc)})
         except Exception as exc:  # noqa: BLE001 - never leak a stack trace
             self._send_json(500, {"error": f"internal error: {exc}"})
         else:
             self._send_json(200, result)
+
+    def _handle_chat_stream(self) -> None:
+        """Stream live chat tokens over Server-Sent Events (SSE)."""
+        import uuid
+        try:
+            body = self._read_json()
+            project_id = body["project_id"]
+            session_id = body["session_id"]
+            model_id = body["model_id"]
+            message = body.get("message", "")
+            if not isinstance(message, str) or not message.strip():
+                raise ValueError("message must be a non-empty string")
+            project = api._store().open(project_id)
+            # Validate session + model exist before sending 200 SSE headers
+            api._conv_store(project).get(session_id)
+            runtime.open_model_manifest(project, model_id)
+        except (
+            ProjectNotFound, SessionNotFound, AionModelNotFound,
+            GPTNotFound, TokenizerNotFound, KeyError,
+        ) as exc:
+            self._send_json(404, {"error": str(exc)})
+            return
+        except (ValueError, TypeError) as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+
+        req_id = str(body.get("request_id") or uuid.uuid4().hex[:10])
+        cancel_ev = runtime.register_cancel_token(req_id)
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+        def emit(event: str, payload: dict) -> None:
+            chunk = (
+                f"event: {event}\n"
+                f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+            ).encode("utf-8")
+            try:
+                self.wfile.write(chunk)
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                cancel_ev.set()
+
+        try:
+            runtime.run_chat_turn(
+                project,
+                session_id=session_id,
+                model_id=model_id,
+                user_message=message,
+                emit=emit,
+                cancel_event=cancel_ev,
+                temperature=float(body.get("temperature", 0.7)),
+                top_p=float(body.get("top_p", 0.9)),
+                top_k=int(body.get("top_k", 40)),
+                repetition_penalty=float(body.get("repetition_penalty", 1.12)),
+                max_new_tokens=int(body.get("max_new_tokens", 256)),
+                strategy=body.get("strategy"),
+                system_prompt=body.get("system_prompt"),
+                use_rag=bool(body.get("use_rag", False)),
+                use_tools=bool(body.get("use_tools", False)),
+                enable_thinking=bool(body.get("enable_thinking", False)),
+                seed=int(body["seed"]) if body.get("seed") is not None else None,
+                request_id=req_id,
+            )
+        except Exception as exc:  # noqa: BLE001
+            emit("error", {"error": str(exc)})
+        finally:
+            runtime.release_cancel_token(req_id)
 
     # ── helpers ────────────────────────────────────────────────────────────────
     def _read_json(self) -> dict:

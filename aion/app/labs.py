@@ -64,11 +64,11 @@ _LABS: list[dict] = [
      "scope": Scope.PROJECT, "status": Status.ACTIVE,
      "description": "Build and inspect transformer encoder/decoder architectures."},
     {"id": "evaluation", "name": "Evaluation Lab", "icon": "📊", "order": 35,
-     "scope": Scope.PROJECT, "status": Status.COMING_SOON,
-     "description": "Evaluate and compare models."},
+     "scope": Scope.PROJECT, "status": Status.ACTIVE,
+     "description": "Evaluate perplexity, BPC, and compare models side by side."},
     {"id": "inference", "name": "Inference Lab", "icon": "💬", "order": 36,
-     "scope": Scope.PROJECT, "status": Status.COMING_SOON,
-     "description": "Run and converse with trained models."},
+     "scope": Scope.PROJECT, "status": Status.ACTIVE,
+     "description": "Chat live with your trained AION models with streaming, RAG, and tools."},
 ]
 
 

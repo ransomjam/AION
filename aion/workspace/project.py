@@ -24,6 +24,7 @@ SUBDIRS = (
     "experiments",
     "evaluations",
     "exports",
+    "conversations", # interactive chat sessions & feedback flywheel
     "cache",         # all derived artifacts, safely deletable
     "logs",          # job records + run logs
 )

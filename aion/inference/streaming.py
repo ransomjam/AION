@@ -37,6 +37,10 @@ class StreamingCallback:
             The full ``TokenStep`` record for this position.
         """
 
+    def should_stop(self) -> bool:
+        """Return True to cancel generation early (e.g. user clicked Stop)."""
+        return False
+
     def on_complete(self, result: GenerationResult) -> None:
         """Called once when generation finishes (before returning to caller).
 

@@ -34,32 +34,68 @@ class CrossEntropyLoss(Module):
 
     Parameters
     ----------
-    predictions:
-        Logits of shape ``[batch, num_classes]``.
-    targets:
-        Integer class indices of shape ``[batch]``.  Not a ``Tensor``.
+    ignore_index:
+        Optional target label value to exclude from loss and gradient
+        computation (e.g. ``-100`` for masking prompt tokens during chat SFT).
     """
 
+    def __init__(self, ignore_index: int | None = None) -> None:
+        super().__init__()
+        self.ignore_index = ignore_index
+
     def forward(self, predictions: Tensor, targets) -> Tensor:  # type: ignore[override]
-        batch = np.asarray(targets, dtype=np.intp).shape[0]
+        targets_np = np.asarray(targets, dtype=np.intp)
+        batch = targets_np.shape[0]
         lsm = log_softmax(predictions, axis=-1)
-        # Row and column indices must live wherever the logits live: one pair
-        # of index arrays, built once and reused by the backward closure.
-        rows = backend.as_index(np.arange(batch))
-        cols = backend.as_index(targets)
+
+        if self.ignore_index is None:
+            rows = backend.as_index(np.arange(batch))
+            cols = backend.as_index(targets_np)
+            nll_data = -lsm.data[rows, cols]
+            loss_val = nll_data.mean()
+
+            out = Tensor(loss_val)
+            if lsm.requires_grad:
+                out.requires_grad = True
+                def _backward() -> None:
+                    g = xp.zeros_like(lsm.data)
+                    g[rows, cols] = -1.0 / batch
+                    if lsm.grad is None:
+                        lsm.grad = xp.zeros_like(lsm.data)
+                    lsm.grad += out.grad * g
+                out._backward = _backward
+                out._inputs = (lsm,)
+            return out
+
+        valid_mask = targets_np != self.ignore_index
+        valid_idx = np.nonzero(valid_mask)[0]
+        n_valid = int(valid_idx.shape[0])
+        if n_valid == 0:
+            out = Tensor(xp.asarray(0.0, dtype=lsm.data.dtype))
+            if lsm.requires_grad:
+                out.requires_grad = True
+                def _backward_zero() -> None:
+                    if lsm.grad is None:
+                        lsm.grad = xp.zeros_like(lsm.data)
+                out._backward = _backward_zero
+                out._inputs = (lsm,)
+            return out
+
+        rows = backend.as_index(valid_idx)
+        cols = backend.as_index(targets_np[valid_idx])
         nll_data = -lsm.data[rows, cols]
         loss_val = nll_data.mean()
 
         out = Tensor(loss_val)
         if lsm.requires_grad:
             out.requires_grad = True
-            def _backward() -> None:
+            def _backward_masked() -> None:
                 g = xp.zeros_like(lsm.data)
-                g[rows, cols] = -1.0 / batch
+                g[rows, cols] = -1.0 / n_valid
                 if lsm.grad is None:
                     lsm.grad = xp.zeros_like(lsm.data)
                 lsm.grad += out.grad * g
-            out._backward = _backward
+            out._backward = _backward_masked
             out._inputs = (lsm,)
         return out
 

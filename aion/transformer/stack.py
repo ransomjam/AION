@@ -93,27 +93,13 @@ class TransformerStack(Module):
         self,
         x: Tensor,
         mask: AttentionMask | None = None,
+        *,
+        kv_cache=None,
     ) -> tuple[Tensor, list[np.ndarray]]:
-        """Run the stack.
-
-        Parameters
-        ----------
-        x:
-            Input of shape ``[batch, seq, d_model]``.
-        mask:
-            Optional ``AttentionMask`` passed to every block.
-
-        Returns
-        -------
-        output:
-            Shape ``[batch, seq, d_model]``.
-        block_weights:
-            List of ``N`` attention weight arrays, each
-            ``[batch, n_heads, seq, seq]``.  Detached from the graph.
-        """
+        """Run the stack (optionally with a KV cache for decoding)."""
         block_weights: list[np.ndarray] = []
-        for block in self._blocks:
-            x, w = block(x, mask)
+        for idx, block in enumerate(self._blocks):
+            x, w = block(x, mask, kv_cache=kv_cache, layer_idx=idx)
             block_weights.append(w)
         return self.norm(x), block_weights
 

@@ -70,6 +70,8 @@ const stat = (n, label) => el("div", { class: "stat" },
 
 // ── Panels registry (id -> render fn) ─────────────────────────────────────────
 const PANELS = {};
+window.PANELS = PANELS;
+window.AION = { el, apiPost, apiGet, main, toast, state, stat, requireProject: (...a) => requireProject(...a), select: (...a) => select(...a) };
 
 // Project Explorer -------------------------------------------------------------
 PANELS.projects = async function () {

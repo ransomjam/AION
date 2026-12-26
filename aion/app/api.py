@@ -20,7 +20,8 @@ from aion.datasets import (
 )
 from aion.tokenizers import ByteLevelBPETokenizer, TokenizerNotFound, TokenizerStore
 from aion.embeddings import CBOWEmbedding, EmbeddingNotFound, EmbeddingStore
-from . import labs
+from aion.chat import ConversationStore, ProjectRetriever, SessionNotFound, ToolRegistry
+from . import labs, runtime
 
 __all__ = [
     "labs_registry", "tokenize_report", "vocabulary_report",
@@ -34,6 +35,11 @@ __all__ = [
     "set_default_tokenizer", "encode_with_tokenizer",
     "train_embedding", "list_embeddings", "get_embedding", "delete_embedding",
     "set_default_embedding", "query_embedding", "project_embedding_pca",
+    "list_models", "get_model", "delete_model",
+    "list_sessions", "create_session", "get_session", "update_session",
+    "delete_session", "clear_session", "set_message_feedback", "export_flywheel",
+    "chat_complete", "stop_generation", "list_tools",
+    "evaluate_model", "list_evaluations", "compare_models",
     "set_workspace_root",
 ]
 
@@ -564,3 +570,193 @@ def get_job(project_id, job_id) -> dict:
     if job is None:
         raise KeyError(f"no job {job_id!r}")
     return {"job": job.to_dict()}
+
+
+# ── models (project-scoped; unified aion-lm-v1 + gpt-v1) ──────────────────────
+
+def list_models(project_id) -> dict:
+    project = _store().open(project_id)
+    return {"models": runtime.list_project_models(project)}
+
+
+def get_model(project_id, model_id) -> dict:
+    project = _store().open(project_id)
+    return {"model": runtime.open_model_manifest(project, model_id)}
+
+
+def delete_model(project_id, model_id) -> dict:
+    project = _store().open(project_id)
+    runtime.delete_project_model(project, model_id)
+    return {"deleted": model_id}
+
+
+# ── chat sessions & flywheel (Inference Lab) ──────────────────────────────────
+
+def _conv_store(project) -> ConversationStore:
+    return ConversationStore(project.dir("conversations"))
+
+
+def list_sessions(project_id) -> dict:
+    project = _store().open(project_id)
+    return {"sessions": _conv_store(project).list()}
+
+
+def create_session(project_id, *, title="New chat", model_id="", system_prompt=None) -> dict:
+    project = _store().open(project_id)
+    s = _conv_store(project).create(title=title, model_id=model_id, system_prompt=system_prompt)
+    return {"session": s}
+
+
+def get_session(project_id, session_id) -> dict:
+    project = _store().open(project_id)
+    return {"session": _conv_store(project).get(session_id)}
+
+
+def update_session(project_id, session_id, *, title=None, model_id=None, system_prompt=None) -> dict:
+    project = _store().open(project_id)
+    s = _conv_store(project).update(
+        session_id, title=title, model_id=model_id, system_prompt=system_prompt
+    )
+    return {"session": s}
+
+
+def delete_session(project_id, session_id) -> dict:
+    project = _store().open(project_id)
+    _conv_store(project).delete(session_id)
+    return {"deleted": session_id}
+
+
+def clear_session(project_id, session_id) -> dict:
+    project = _store().open(project_id)
+    return {"session": _conv_store(project).clear_messages(session_id)}
+
+
+def set_message_feedback(
+    project_id, session_id, message_index, rating, *, ideal_reply=None
+) -> dict:
+    project = _store().open(project_id)
+    s = _conv_store(project).set_feedback(
+        session_id, int(message_index), rating, ideal_reply=ideal_reply
+    )
+    return {"session": s}
+
+
+def export_flywheel(project_id) -> dict:
+    """Export rated chats to SFT & DPO JSONL files under ``exports/``."""
+    import json
+    project = _store().open(project_id)
+    data = _conv_store(project).export_flywheel()
+    exp_dir = project.dir("exports")
+    sft_path = exp_dir / "flywheel_sft.jsonl"
+    dpo_path = exp_dir / "flywheel_dpo.jsonl"
+    sft_path.write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in data["sft"]) + ("\n" if data["sft"] else ""),
+        encoding="utf-8",
+    )
+    dpo_path.write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in data["dpo"]) + ("\n" if data["dpo"] else ""),
+        encoding="utf-8",
+    )
+    return {
+        "sft_count": data["sft_count"],
+        "dpo_count": data["dpo_count"],
+        "sft_path": str(sft_path),
+        "dpo_path": str(dpo_path),
+    }
+
+
+def list_tools(project_id) -> dict:
+    project = _store().open(project_id)
+    reg = ToolRegistry(retriever=ProjectRetriever(project.data_dir()))
+    return {"tools": reg.list_tools()}
+
+
+def chat_complete(
+    project_id,
+    session_id,
+    model_id,
+    message,
+    *,
+    temperature=0.7,
+    top_p=0.9,
+    top_k=40,
+    repetition_penalty=1.12,
+    max_new_tokens=256,
+    strategy=None,
+    system_prompt=None,
+    use_rag=False,
+    use_tools=False,
+    enable_thinking=False,
+    seed=None,
+) -> dict:
+    if not isinstance(message, str) or not message.strip():
+        raise ValueError("message must be a non-empty string")
+    project = _store().open(project_id)
+    return runtime.run_chat_turn(
+        project,
+        session_id=session_id,
+        model_id=model_id,
+        user_message=message,
+        temperature=float(temperature),
+        top_p=float(top_p),
+        top_k=int(top_k),
+        repetition_penalty=float(repetition_penalty),
+        max_new_tokens=int(max_new_tokens),
+        strategy=strategy,
+        system_prompt=system_prompt,
+        use_rag=bool(use_rag),
+        use_tools=bool(use_tools),
+        enable_thinking=bool(enable_thinking),
+        seed=int(seed) if seed is not None else None,
+    )
+
+
+def stop_generation(request_id) -> dict:
+    if not isinstance(request_id, str) or not request_id:
+        raise ValueError("request_id is required")
+    return {"request_id": request_id, "stopped": runtime.request_cancel(request_id)}
+
+
+# ── Evaluation Lab ────────────────────────────────────────────────────────────
+
+def evaluate_model(
+    project_id, model_id, dataset_id, *, max_chunks=32, sample_prompts=None
+) -> dict:
+    project = _store().open(project_id)
+    report = runtime.evaluate_model_on_dataset(
+        project,
+        model_id=model_id,
+        dataset_id=dataset_id,
+        max_chunks=int(max_chunks),
+        sample_prompts=sample_prompts,
+    )
+    return {"evaluation": report}
+
+
+def list_evaluations(project_id) -> dict:
+    project = _store().open(project_id)
+    return {"evaluations": runtime.list_project_evaluations(project)}
+
+
+def compare_models(
+    project_id,
+    model_a_id,
+    model_b_id,
+    prompt,
+    *,
+    system_prompt=None,
+    max_new_tokens=128,
+    temperature=0.0,
+) -> dict:
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("prompt is required")
+    project = _store().open(project_id)
+    return runtime.compare_two_models(
+        project,
+        model_a_id=model_a_id,
+        model_b_id=model_b_id,
+        prompt=prompt,
+        system_prompt=system_prompt,
+        max_new_tokens=int(max_new_tokens),
+        temperature=float(temperature),
+    )

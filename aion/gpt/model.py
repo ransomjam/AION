@@ -117,27 +117,16 @@ class GPTModel(Module):
     def forward(
         self,
         token_ids: np.ndarray,
+        *,
+        kv_cache=None,
     ) -> tuple[Tensor, list[np.ndarray]]:
-        """Forward pass.
-
-        Parameters
-        ----------
-        token_ids:
-            Integer array of shape ``[batch, seq_len]``.
-
-        Returns
-        -------
-        logits:
-            Shape ``[batch, seq_len, vocab_size]``.
-        attn_weights:
-            List of ``n_layers`` attention weight arrays, each
-            ``[batch, n_heads, seq_len, seq_len]``.
-        """
+        """Forward pass (optionally incremental with ``kv_cache``)."""
         mask = object.__getattribute__(self, "_causal_mask")
-        x = self.embedding(token_ids)           # [batch, seq, d_model]
-        x = self.pos_encoding(x)                # [batch, seq, d_model]
-        x, attn_weights = self.stack(x, mask)   # [batch, seq, d_model]
-        logits = self.head(x)                   # [batch, seq, vocab_size]
+        offset = kv_cache.seq_len if kv_cache is not None else 0
+        x = self.embedding(token_ids)                    # [batch, seq, d_model]
+        x = self.pos_encoding(x, offset=offset)          # [batch, seq, d_model]
+        x, attn_weights = self.stack(x, mask, kv_cache=kv_cache)
+        logits = self.head(x)                            # [batch, seq, vocab_size]
         return logits, attn_weights
 
     def __repr__(self) -> str:
