@@ -88,7 +88,7 @@
     useRag: false,
     useTools: false,
     enableThinking: false,
-    temperature: 0.7,
+    temperature: 0.5,
     topP: 0.9,
     maxNewTokens: 256,
     streaming: false,

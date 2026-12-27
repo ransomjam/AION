@@ -72,6 +72,11 @@ PRESET_DEFAULTS = {
         "grad_accum": 2, "pretrain_steps": 3000, "lr": 6e-4,
         "sft_epochs": 3, "sft_lr": 2e-4, "dpo_epochs": 1, "dpo_lr": 1.5e-5,
     },
+    "medium": {
+        "vocab_size": 8192, "context_length": 1024, "batch_size": 8,
+        "grad_accum": 4, "pretrain_steps": 12000, "lr": 5e-4,
+        "sft_epochs": 3, "sft_lr": 1.5e-4, "dpo_epochs": 1, "dpo_lr": 1.2e-5,
+    },
     "small": {
         "vocab_size": 16384, "context_length": 2048, "batch_size": 8,
         "grad_accum": 8, "pretrain_steps": 25000, "lr": 4e-4,
@@ -331,9 +336,9 @@ def main() -> None:
                 learning_rate=lr,
                 min_lr=lr / 10.0,
                 warmup_steps=max(5, min(200, pretrain_steps // 10)),
-                eval_every=max(20, pretrain_steps // 4),
+                eval_every=max(20, pretrain_steps // 5),
                 eval_batches=4,
-                checkpoint_every=max(50, pretrain_steps // 2),
+                checkpoint_every=max(50, pretrain_steps // 10),
                 log_every=max(10, pretrain_steps // 10),
                 compile_model=args.compile,
                 seed=args.seed,
@@ -379,6 +384,7 @@ def main() -> None:
             sft_cfg = SFTConfig(
                 epochs=sft_epochs,
                 batch_size=min(batch_size, 8),
+                grad_accum_steps=grad_accum,
                 learning_rate=sft_lr,
                 min_lr=sft_lr / 10.0,
                 max_seq_len=min(ctx_len, model.cfg.max_seq_len),

@@ -111,6 +111,18 @@ PRESETS: dict[str, dict] = {
         "qk_norm": True,
         "tie_weights": True,
     },
+    # ~48M params — AION-0.2-Free: sweet spot for free Kaggle T4 x2 (12h) / Colab
+    "medium": {
+        "d_model": 512,
+        "n_layers": 12,
+        "n_heads": 8,
+        "n_kv_heads": 4,
+        "d_ff": 1408,
+        "max_seq_len": 1024,
+        "rope_theta": 10000.0,
+        "qk_norm": True,
+        "tie_weights": True,
+    },
     # ~155M params — AION-0.2: first genuinely conversational from-scratch model
     # (~$35-$100 on 1x H100 / 4x 4090 over 3B-6B tokens)
     "small": {

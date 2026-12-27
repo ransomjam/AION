@@ -116,6 +116,38 @@ def _write_shards(
     }
 
 
+def _interleaved_hf_stream(specs: list[str], split: str, text_field: str):
+    """Round-robin stream across one or more ``repo[:config]`` HF datasets."""
+    try:
+        from datasets import load_dataset
+    except ImportError as exc:
+        raise SystemExit("Install HuggingFace datasets first: pip install datasets") from exc
+
+    iters = []
+    for spec in specs:
+        if ":" in spec:
+            repo, cfg = spec.split(":", 1)
+        else:
+            repo, cfg = spec, None
+        print(f"  connecting stream: {repo} ({cfg or 'default'})", flush=True)
+        ds = load_dataset(repo, cfg, split=split, streaming=True)
+        iters.append(iter(ds))
+
+    active = list(iters)
+    while active:
+        next_active = []
+        for it in active:
+            try:
+                row = next(it)
+            except StopIteration:
+                continue
+            text = row.get(text_field) or row.get("content") or ""
+            if text:
+                yield text
+            next_active.append(it)
+        active = next_active
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Prepare binary token shards for AION pretraining.")
     parser.add_argument("--project", default="aion-01")
@@ -124,8 +156,10 @@ def main() -> None:
     parser.add_argument("--tokens-per-shard", type=int, default=50_000_000)
     parser.add_argument("--max-tokens", type=int, default=None)
     parser.add_argument("--dtype", choices=["uint16", "uint32"], default="uint16")
-    parser.add_argument("--hf-dataset", default=None, help="Optional HuggingFace dataset repo (streaming)")
+    parser.add_argument("--hf-dataset", default=None, help="Single HuggingFace dataset repo (streaming)")
     parser.add_argument("--hf-config", default=None)
+    parser.add_argument("--hf-mix", nargs="+", default=None,
+                        help="Interleave multiple HF datasets as repo:config (e.g. HuggingFaceFW/fineweb-edu:sample-10BT HuggingFaceTB/smollm-corpus:cosmopedia-v2)")
     parser.add_argument("--hf-split", default="train")
     parser.add_argument("--text-field", default="text")
     args = parser.parse_args()
@@ -134,13 +168,11 @@ def main() -> None:
     tok, tok_m = _resolve_chat_tokenizer(project, args.tokenizer_id)
     print(f"Using tokenizer: {tok_m['id']} (vocab={tok.vocab_size:,})", flush=True)
 
-    if args.hf_dataset:
-        try:
-            from datasets import load_dataset
-        except ImportError as exc:
-            raise SystemExit("Install HuggingFace datasets first: pip install datasets") from exc
-        ds = load_dataset(args.hf_dataset, args.hf_config, split=args.hf_split, streaming=True)
-        texts = (row.get(args.text_field, "") for row in ds)
+    if args.hf_mix:
+        texts = _interleaved_hf_stream(args.hf_mix, args.hf_split, args.text_field)
+    elif args.hf_dataset:
+        spec = f"{args.hf_dataset}:{args.hf_config}" if args.hf_config else args.hf_dataset
+        texts = _interleaved_hf_stream([spec], args.hf_split, args.text_field)
     else:
         ds_store = DatasetStore(project.data_dir())
         def _local_iter():
