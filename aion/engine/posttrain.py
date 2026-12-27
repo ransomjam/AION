@@ -62,11 +62,14 @@ class SFTConfig:
         return asdict(self)
 
 
-def pack_sft_examples(examples: list[SFTExample], max_seq_len: int) -> list[SFTExample]:
+def pack_sft_examples(
+    examples: list[SFTExample], max_seq_len: int, *, separator_id: int | None = None
+) -> list[SFTExample]:
     """Pack short conversations back-to-back up to ``max_seq_len`` to eliminate padding waste.
 
-    Preserves exact assistant-only ``IGNORE_INDEX`` target masks across packed
-    boundaries so the last token of conversation A never predicts conversation B.
+    Preserves the closing ``<|eot|>`` target at the end of every conversation
+    (so the model learns to stop cleanly) while inserting a masked separator
+    step between conversations so conversation A never predicts conversation B.
     """
     packed: list[SFTExample] = []
     cur_in: list[int] = []
@@ -77,13 +80,20 @@ def pack_sft_examples(examples: list[SFTExample], max_seq_len: int) -> list[SFTE
         tgt = ex.target_ids[:max_seq_len]
         if not inp:
             continue
-        if cur_in and len(cur_in) + len(inp) > max_seq_len:
+        sep_cost = 1 if cur_in else 0
+        if cur_in and len(cur_in) + sep_cost + len(inp) > max_seq_len:
             packed.append(SFTExample(cur_in, cur_tg))
             cur_in = []
             cur_tg = []
         if cur_in:
-            # Mask boundary transition so end of prev doc doesn't predict start of next
-            cur_tg[-1] = IGNORE_INDEX
+            # Feed the closing <|eot|> token as input with IGNORE_INDEX target so
+            # the prior token's <|eot|> target stays unmasked, while <|eot|> itself
+            # does not try to predict the next conversation's header.
+            sep = separator_id if separator_id is not None else (
+                cur_tg[-1] if cur_tg[-1] != IGNORE_INDEX else 0
+            )
+            cur_in.append(sep)
+            cur_tg.append(IGNORE_INDEX)
         cur_in.extend(inp)
         cur_tg.extend(tgt)
     if cur_in:

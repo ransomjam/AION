@@ -185,6 +185,18 @@ class TestAionGeneratorAndTraining(unittest.TestCase):
         self.assertAlmostEqual(float(adv.mean()), 0.0, places=5)
         self.assertGreater(adv[-1], adv[0])
 
+    def test_pack_sft_preserves_eot_stop_targets(self):
+        from aion.engine.posttrain import pack_sft_examples
+        eot = 7
+        ex1 = SFTExample([1, 2, 3], [IGNORE_INDEX, 3, eot])
+        ex2 = SFTExample([4, 5, 6], [IGNORE_INDEX, 6, eot])
+        packed = pack_sft_examples([ex1, ex2], max_seq_len=16)
+        self.assertEqual(len(packed), 1)
+        # Both conversations keep their <|eot|> stop target unmasked; separator between them is masked
+        self.assertEqual(packed[0].target_ids.count(eot), 2)
+        self.assertEqual(packed[0].input_ids[3], eot)
+        self.assertEqual(packed[0].target_ids[3], IGNORE_INDEX)
+
 
 if __name__ == "__main__":
     unittest.main()

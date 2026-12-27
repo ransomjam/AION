@@ -28,6 +28,9 @@ Thumbs.db
 # Local machine config
 local.properties
 
+# Model transfer archives (weights belong in workspace/ or external storage, not git)
+*.tar.gz
+
 # Retired Camtinel local artifacts (kept on disk, never committed).
 # Full Camtinel source is preserved at the git tag `camtinel-final`.
 .gradle/
