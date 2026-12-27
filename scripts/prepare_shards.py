@@ -190,6 +190,11 @@ def main() -> None:
         dtype=args.dtype,
     )
     print("Done:", stats)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    if args.hf_dataset or args.hf_mix:
+        import os
+        os._exit(0)
 
 
 if __name__ == "__main__":

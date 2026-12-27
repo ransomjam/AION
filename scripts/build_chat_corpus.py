@@ -589,6 +589,11 @@ def main() -> None:
     print("AION sovereign chat datasets ready:")
     for k, v in res.items():
         print(f"  {k:<22} {v}")
+    sys.stdout.flush()
+    sys.stderr.flush()
+    if args.include_open_chat:
+        import os
+        os._exit(0)
 
 
 if __name__ == "__main__":
