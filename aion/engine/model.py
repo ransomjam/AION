@@ -19,6 +19,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as _grad_checkpoint
 
 from .config import AionLMConfig
 
@@ -224,6 +225,7 @@ class AionLM(nn.Module):
         super().__init__()
         cfg.validate()
         self.cfg = cfg
+        self.grad_checkpoint = False
 
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.d_model)
         self.rope = RotaryEmbedding(
@@ -278,8 +280,12 @@ class AionLM(nn.Module):
             Optional ``TorchKVCache`` for incremental decoding.
         """
         x = self.tok_emb(input_ids)
+        use_ckpt = self.grad_checkpoint and self.training and kv_cache is None
         for block in self.blocks:
-            x = block(x, self.rope, kv_cache=kv_cache)
+            if use_ckpt:
+                x = _grad_checkpoint(block, x, self.rope, None, use_reentrant=False)
+            else:
+                x = block(x, self.rope, kv_cache=kv_cache)
         x = self.norm(x)
         logits = self.lm_head(x)
 

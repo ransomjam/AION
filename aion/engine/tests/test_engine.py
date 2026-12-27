@@ -197,6 +197,22 @@ class TestAionGeneratorAndTraining(unittest.TestCase):
         self.assertEqual(packed[0].input_ids[3], eot)
         self.assertEqual(packed[0].target_ids[3], IGNORE_INDEX)
 
+    def test_grad_checkpoint_and_eot_loss_weighting(self):
+        model = AionLM(self.cfg, seed=31)
+        prompt_ids = self.tok.encode("<|user|>Hello<|eot|><|assistant|>")
+        reply_ids = self.tok.encode("Hi there!<|eot|>")
+        full = prompt_ids + reply_ids
+        ex = SFTExample(full[:-1], [IGNORE_INDEX] * (len(prompt_ids) - 1) + reply_ids)
+        trainer = SFTTrainer(
+            model, [ex] * 4, pad_id=self.tok.pad_id, eot_id=self.tok.eot_id,
+            config=SFTConfig(
+                epochs=4, batch_size=2, learning_rate=5e-3, max_seq_len=64,
+                eot_loss_weight=3.0, grad_checkpoint=True, precision="fp32",
+            ),
+        )
+        m = trainer.train()
+        self.assertLess(m["final_loss"], m["initial_loss"])
+
 
 if __name__ == "__main__":
     unittest.main()

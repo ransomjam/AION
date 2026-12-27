@@ -51,6 +51,8 @@ class PretrainConfig:
     log_every: int = 20
     precision: str = "auto"            # "auto" | "bf16" | "fp16" | "fp32"
     compile_model: bool = False
+    grad_checkpoint: bool = False
+    use_fsdp: bool = False
     seed: int = 42
 
     def to_dict(self) -> dict:
@@ -108,7 +110,11 @@ def build_adamw(
         {"params": decay_params, "weight_decay": weight_decay},
         {"params": no_decay_params, "weight_decay": 0.0},
     ]
-    return torch.optim.AdamW(groups, lr=lr, betas=(beta1, beta2), eps=1e-8)
+    use_fused = any(p.is_cuda for p in decay_params + no_decay_params)
+    try:
+        return torch.optim.AdamW(groups, lr=lr, betas=(beta1, beta2), eps=1e-8, fused=use_fused)
+    except (TypeError, RuntimeError):
+        return torch.optim.AdamW(groups, lr=lr, betas=(beta1, beta2), eps=1e-8)
 
 
 def compute_lr(step: int, cfg: PretrainConfig) -> float:
@@ -204,19 +210,36 @@ class AionPretrainer:
         self.is_master = self.rank == 0
 
         self.raw_model = model.to(self.device)
+        self.raw_model.grad_checkpoint = bool(self.cfg.grad_checkpoint)
         self.model: torch.nn.Module = self.raw_model
-        if self.cfg.compile_model and hasattr(torch, "compile"):
+        if self.cfg.compile_model and hasattr(torch, "compile") and not self.cfg.use_fsdp:
             self.model = torch.compile(self.model)
         if self.use_ddp:
-            self.model = torch.nn.parallel.DistributedDataParallel(
-                self.model, device_ids=[self.device.index] if self.device.type == "cuda" else None
-            )
+            if self.cfg.use_fsdp:
+                from functools import partial
+                from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+                from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
+                from .model import AionBlock
+                auto_wrap = partial(
+                    transformer_auto_wrap_policy, transformer_layer_cls={AionBlock}
+                )
+                self.model = FSDP(
+                    self.model,
+                    auto_wrap_policy=auto_wrap,
+                    device_id=self.device.index if self.device.type == "cuda" else None,
+                    use_orig_params=True,
+                )
+            else:
+                self.model = torch.nn.parallel.DistributedDataParallel(
+                    self.model, device_ids=[self.device.index] if self.device.type == "cuda" else None
+                )
 
         self.train_stream = train_stream
         self.val_stream = val_stream
         self.checkpoint_dir = Path(checkpoint_dir) if checkpoint_dir else None
+        opt_target = self.model if (self.use_ddp and self.cfg.use_fsdp) else self.raw_model
         self.optimizer = build_adamw(
-            self.raw_model,
+            opt_target,
             lr=self.cfg.learning_rate,
             weight_decay=self.cfg.weight_decay,
             beta1=self.cfg.beta1,

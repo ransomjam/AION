@@ -55,6 +55,8 @@ class SFTConfig:
     grad_clip: float = 1.0
     max_seq_len: int = 1024
     pack_sequences: bool = True
+    eot_loss_weight: float = 3.0   # Upweight <|eot|> so assistant turns stop cleanly
+    grad_checkpoint: bool = False
     precision: str = "auto"
     seed: int = 42
 
@@ -130,6 +132,7 @@ class SFTTrainer:
         val_examples: list[SFTExample] | None = None,
         *,
         pad_id: int = 0,
+        eot_id: int | None = None,
         config: SFTConfig | None = None,
         device: torch.device | None = None,
     ) -> None:
@@ -139,18 +142,20 @@ class SFTTrainer:
         auto_dev, self.amp_dtype = select_device_and_dtype(self.cfg.precision)
         self.device = device or auto_dev
         self.model = model.to(self.device)
+        self.model.grad_checkpoint = bool(self.cfg.grad_checkpoint)
         self.max_len = min(self.cfg.max_seq_len, self.model.cfg.max_seq_len)
         self.train_examples = (
-            pack_sft_examples(train_examples, self.max_len)
+            pack_sft_examples(train_examples, self.max_len, separator_id=eot_id)
             if self.cfg.pack_sequences
             else train_examples
         )
         self.val_examples = (
-            pack_sft_examples(val_examples, self.max_len)
+            pack_sft_examples(val_examples, self.max_len, separator_id=eot_id)
             if (val_examples and self.cfg.pack_sequences)
             else (val_examples or [])
         )
         self.pad_id = pad_id
+        self.eot_id = eot_id
 
         self.optimizer = build_adamw(
             self.model,
@@ -217,7 +222,24 @@ class SFTTrainer:
                 x, y = x.to(self.device), y.to(self.device)
 
                 with self._autocast():
-                    _, loss = self.model(x, targets=y, ignore_index=IGNORE_INDEX)
+                    if self.eot_id is not None and self.cfg.eot_loss_weight != 1.0:
+                        logits, _ = self.model(x)
+                        per_tok = F.cross_entropy(
+                            logits.reshape(-1, logits.size(-1)),
+                            y.reshape(-1),
+                            ignore_index=IGNORE_INDEX,
+                            reduction="none",
+                        )
+                        flat_y = y.reshape(-1)
+                        valid = flat_y != IGNORE_INDEX
+                        weights = torch.where(
+                            flat_y == self.eot_id,
+                            torch.full_like(per_tok, float(self.cfg.eot_loss_weight)),
+                            torch.ones_like(per_tok),
+                        ) * valid.float()
+                        loss = (per_tok * weights).sum() / weights.sum().clamp(min=1.0)
+                    else:
+                        _, loss = self.model(x, targets=y, ignore_index=IGNORE_INDEX)
                     scaled = loss / self.cfg.grad_accum_steps
                 if self.use_scaler:
                     self.scaler.scale(scaled).backward()

@@ -202,8 +202,14 @@ def main() -> None:
     parser.add_argument("--shard-dtype", choices=["uint16", "uint32"], default="uint16")
     parser.add_argument("--skip-build-corpus", action="store_true",
                         help="Use existing exports/aion_sft.jsonl and aion_dpo.jsonl without regenerating")
+    parser.add_argument("--checkpoint-dir", type=str, default=None,
+                        help="Custom checkpoint directory (e.g. Google Drive or Kaggle Dataset for cross-session resume)")
     parser.add_argument("--retrain-tokenizer", action="store_true")
     parser.add_argument("--compile", action="store_true")
+    parser.add_argument("--grad-checkpoint", action="store_true",
+                        help="Enable activation checkpointing (~65% VRAM reduction for 155M-1.2B models)")
+    parser.add_argument("--fsdp", action="store_true",
+                        help="Enable FSDP optimizer/gradient sharding across multi-GPU runs")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
@@ -341,9 +347,15 @@ def main() -> None:
                 checkpoint_every=max(50, pretrain_steps // 10),
                 log_every=max(10, pretrain_steps // 10),
                 compile_model=args.compile,
+                grad_checkpoint=args.grad_checkpoint,
+                use_fsdp=args.fsdp,
                 seed=args.seed,
             )
-            ckpt_dir = project.dir("checkpoints") / f"aion_lm_{args.preset}"
+            ckpt_dir = (
+                Path(args.checkpoint_dir)
+                if args.checkpoint_dir
+                else project.dir("checkpoints") / f"aion_lm_{args.preset}"
+            )
             pretrainer = AionPretrainer(
                 model, train_stream, val_stream=val_stream, config=pre_cfg, checkpoint_dir=ckpt_dir
             )
@@ -388,6 +400,7 @@ def main() -> None:
                 learning_rate=sft_lr,
                 min_lr=sft_lr / 10.0,
                 max_seq_len=min(ctx_len, model.cfg.max_seq_len),
+                grad_checkpoint=args.grad_checkpoint,
                 seed=args.seed,
             )
             sft_trainer = SFTTrainer(
@@ -395,6 +408,7 @@ def main() -> None:
                 sft_examples[:split_idx],
                 val_examples=sft_examples[split_idx:],
                 pad_id=tok.pad_id,
+                eot_id=tok.eot_id,
                 config=sft_cfg,
             )
             sft_metrics = sft_trainer.train(progress_fn=_log_progress)
