@@ -10,6 +10,12 @@
 #   - Fits inside ONE free Kaggle GPU T4 x2 (12h) commit, or resumable Colab runs!
 set -euo pipefail
 
+# Prevent NCCL PCIe P2P deadlocks on virtualized Kaggle T4 x2 and stream logs live
+export NCCL_P2P_DISABLE=1
+export NCCL_IB_DISABLE=1
+export TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+export PYTHONUNBUFFERED=1
+
 PROJECT="${AION_PROJECT:-aion-01}"
 OUT_BUNDLE="${AION_OUT_BUNDLE:-/kaggle/working/aion-02-medium-bundle.tar.gz}"
 SHARDS_DIR="${AION_SHARDS_DIR:-/kaggle/temp/aion02_shards}"
