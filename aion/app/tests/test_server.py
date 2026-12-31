@@ -226,6 +226,63 @@ class ServerSmokeTest(unittest.TestCase):
         self.assertIn("a", cmp_res)
         self.assertIn("b", cmp_res)
 
+        # Public showcase routes: /chat, /api/public/models, /api/public/chat/stream
+        st, html, ctype = self._get("/chat")
+        self.assertEqual(st, 200)
+        self.assertIn("text/html", ctype)
+        self.assertIn(b"Meet AION.", html)
+
+        st, pub_raw, _ = self._get("/api/public/models")
+        self.assertEqual(st, 200)
+        pub_models = json.loads(pub_raw)["models"]
+        self.assertTrue(any(m["id"] == mid for m in pub_models))
+
+        pub_req = urllib.request.Request(
+            self._url("/api/public/chat/stream"),
+            data=json.dumps({
+                "model_id": mid,
+                "messages": [{"role": "user", "content": "What about MoMo PIN?"}],
+                "max_new_tokens": 10,
+                "temperature": 0.0,
+            }).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(pub_req, timeout=10) as resp:
+            self.assertEqual(resp.status, 200)
+            pub_sse = resp.read().decode("utf-8")
+        self.assertIn("event: start", pub_sse)
+        self.assertIn("event: token", pub_sse)
+        self.assertIn("event: done", pub_sse)
+
+    def test_public_only_mode_locks_internal_routes(self):
+        pub_srv = build_server("127.0.0.1", 0, public_only=True, public_project="chatproj")
+        pub_port = pub_srv.server_address[1]
+        t = threading.Thread(target=pub_srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{pub_port}/", timeout=5) as r:
+                self.assertEqual(r.status, 200)
+                self.assertIn(b"Meet AION.", r.read())
+
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(f"http://127.0.0.1:{pub_port}/api/labs", timeout=5)
+            self.assertEqual(ctx.exception.code, 403)
+            ctx.exception.close()
+
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{pub_port}/api/projects/list",
+                data=b"{}", headers={"Content-Type": "application/json"}, method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx2:
+                urllib.request.urlopen(req, timeout=5)
+            self.assertEqual(ctx2.exception.code, 403)
+            ctx2.exception.close()
+        finally:
+            pub_srv.shutdown()
+            pub_srv.server_close()
+            t.join(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()

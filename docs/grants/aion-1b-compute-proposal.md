@@ -15,11 +15,15 @@
 ## 3. Proven Scaling Ladder (Real Measured Results Already Achieved)
 Before requesting 1B-scale compute, we proved the complete end-to-end sovereign pipeline (`Tokenizer → Pretrain → Packed SFT → RPO-DPO → Evaluation`) on consumer/free T4 GPUs:
 
-| Model (100% From Scratch) | Params | Pretraining Corpus | Val PPL | Out-of-Domain BPC | SFT Val Loss | DPO Pref Acc / Margin | Local CPU Inference |
-|---|---:|---|---:|---:|---:|---:|---:|
-| **`AION-Cyber-Specialist`** | 14.16M | FineWeb-Edu (180M tok) | 20.41 | **2.2515** | **1.711** | **73.04%** / `+2.156` | 23–33 tok/s |
-| **`AION-STEM-Textbooks`** | 14.16M | Cosmopedia v2 (180M tok) | **9.16** | 2.5451 | 1.825 | 68.19% / `+1.041` | 23–33 tok/s |
-| **`AION-0.2-Medium`** | 37M–48M | FineWeb-Edu + Cosmopedia (300M–700M tok) | *in progress* | — | — | — | ~8–12 tok/s |
+| Model (100% From Scratch) | Params | Vocab | Pretraining Corpus | Out-of-Domain BPC ↓ | DPO Pref Acc / Margin | Local CPU Speed |
+|---|---:|---:|---|---:|---:|---:|
+| **`AION-Micro-Chat`** | 14.16M | 4,096 | FineWeb-Edu (150M tok) | 2.3086 | 67.96% / `+1.013` | 19–22 tok/s |
+| **`AION-Cyber-Specialist`** | 14.16M | 4,096 | FineWeb-Edu (180M tok) | 2.2515 | **73.04%** / `+2.156` | 23–33 tok/s |
+| **`AION-STEM-Textbooks`** | 14.16M | 4,096 | Cosmopedia v2 (180M tok) | 2.5451 *(9.16 val PPL)* | 68.19% / `+1.041` | 23–33 tok/s |
+| **`AION-0.2-Medium`** | 39.60M | 8,192 | FineWeb-Edu + Cosmopedia (700M tok) | 2.0267 | — | 12–16 tok/s |
+| **`AION-0.3-155M` *(Flagship)*** | **113.27M** | **16,384** | FineWeb-Edu + Cosmopedia (600M tok) | **1.9266** | 68.73% / **`+2.327`** | 5–8 tok/s |
+
+Monotonic scaling verified across an **8× parameter jump** (`14.16M → 39.60M → 113.27M`) with out-of-domain BPC dropping cleanly **`2.3086 → 2.0267 → 1.9266`**, bilingual French/English fluency, and exact verbatim entity/URL extraction on regional mobile-money phishing triage.
 
 ## 4. Technical Plan for `AION-1.0-1B` (What the Grant Funds)
 - **Architecture (`aion-lm-v1`, `flagship` preset)**: ~1.2B parameters (`d_model=2048`, 24 layers, 16 query heads / 4 KV heads GQA, `d_ff=5504` SwiGLU, RMSNorm, QK-Norm, RoPE, 4,096–8,192 context, 32,768 sovereign byte-level BPE vocab with atomic chat/reasoning/tool tokens).

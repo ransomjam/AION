@@ -347,6 +347,116 @@ def run_chat_turn(
     return payload
 
 
+# ── Public / Investor Showcase Runtime (stateless, read-only, isolated) ──────
+
+def list_public_models(project) -> list[dict]:
+    """Return curated public-safe model cards sorted flagship-first."""
+    all_models = list_project_models(project)
+    # Prefer aligned DPO chat models; fall back to all models if none are DPO.
+    dpo_models = [m for m in all_models if m.get("stage") == "dpo"]
+    chosen = dpo_models if dpo_models else all_models
+    # Sort largest parameter count first so flagship (e.g. 113M) is default #1
+    chosen.sort(key=lambda m: (int(m.get("param_count") or 0), m.get("created_at", "")), reverse=True)
+    out = []
+    for m in chosen:
+        cfg = m.get("config") or {}
+        out.append({
+            "id": m["id"],
+            "name": m.get("name", m["id"]),
+            "stage": m.get("stage", "chat"),
+            "architecture": m.get("architecture", AION_LM_ARCH),
+            "param_count": int(m.get("param_count") or 0),
+            "context_length": int(cfg.get("max_seq_len") or 512),
+            "vocab_size": int(cfg.get("vocab_size") or 0),
+            "description": m.get("description", ""),
+        })
+    return out
+
+
+def stream_public_chat(
+    project,
+    *,
+    model_id: str | None,
+    messages: list[dict],
+    emit: Callable[[str, dict], None],
+    cancel_event: threading.Event,
+    temperature: float = 0.4,
+    max_new_tokens: int = 192,
+    request_id: str | None = None,
+) -> dict:
+    """Stateless, disk-safe SSE chat generation for public & investor visitors."""
+    public_models = list_public_models(project)
+    if not public_models:
+        raise AionModelNotFound("No trained AION models are available yet.")
+
+    allowed_ids = {m["id"] for m in public_models}
+    target_id = model_id if (model_id and model_id in allowed_ids) else public_models[0]["id"]
+
+    # Sanitize and cap untrusted external history
+    clean_msgs: list[dict] = []
+    for item in (messages or [])[-10:]:
+        if not isinstance(item, dict):
+            continue
+        role = item.get("role")
+        content = str(item.get("content") or "").strip()
+        if role in ("user", "assistant") and content:
+            clean_msgs.append({"role": role, "content": content[:2000]})
+    if not clean_msgs or clean_msgs[-1]["role"] != "user":
+        raise ValueError("Please enter a message.")
+
+    req_id = request_id or uuid.uuid4().hex[:10]
+    model, tokenizer, manifest, arch = load_model_bundle(project, target_id)
+    generator = build_generator(model, tokenizer, arch)
+
+    emit("start", {
+        "request_id": req_id,
+        "model_id": target_id,
+        "model_name": manifest.get("name", target_id),
+        "param_count": int(manifest.get("param_count") or 0),
+        "architecture": arch,
+    })
+
+    max_ctx = int(manifest.get("config", {}).get("max_seq_len", 512))
+    eff_temp = max(0.05, min(1.2, float(temperature)))
+    eff_max_new = max(16, min(int(max_new_tokens), 320, max(16, max_ctx - 16)))
+    eff_strategy = "greedy" if eff_temp <= 0.05 else "top_p"
+
+    gen_cfg = GenerationConfig(
+        strategy=eff_strategy,
+        temperature=eff_temp,
+        top_k=40 if eff_strategy != "greedy" else 0,
+        top_p=0.9 if eff_strategy != "greedy" else 1.0,
+        repetition_penalty=1.15,
+        max_new_tokens=eff_max_new,
+        max_context_len=max_ctx,
+        stop_sequences=ChatTemplate.stop_sequences(),
+        stop_token_ids=ChatTemplate.stop_token_ids(tokenizer),
+        stop_on_eos=True,
+        use_kv_cache=True,
+    )
+
+    prompt = ChatTemplate.render_prompt(
+        clean_msgs,
+        system_prompt=DEFAULT_SYSTEM_PROMPT,
+        add_generation_prompt=True,
+    )
+    cb = _EventStreamCallback(emit, cancel_event)
+    result = generator.generate(prompt, gen_cfg, callback=cb)
+
+    raw = tokenizer.decode(result.generated_ids, skip_special_tokens=False)
+    parsed = ChatTemplate.parse_assistant_output(raw)
+    payload = {
+        "request_id": req_id,
+        "model_id": target_id,
+        "model_name": manifest.get("name", target_id),
+        "param_count": int(manifest.get("param_count") or 0),
+        "content": parsed["content"] or result.generated_text.strip(),
+        "metrics": result.metrics.to_dict(),
+    }
+    emit("done", payload)
+    return payload
+
+
 # ── Quantitative Evaluation & Side-by-Side Arena ──────────────────────────────
 
 def evaluate_model_on_dataset(

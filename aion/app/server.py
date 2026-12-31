@@ -159,23 +159,54 @@ POST_ROUTES = {
 
 
 class AionHandler(BaseHTTPRequestHandler):
-    server_version = "AION/0.0"
+    server_version = "AION/0.1"
+
+    def _is_public_only(self) -> bool:
+        return bool(getattr(self.server, "public_only", False))
+
+    def _public_project_id(self) -> str:
+        return str(getattr(self.server, "public_project", "aion-01"))
 
     def do_GET(self) -> None:
         path = urlparse(self.path).path
-        if path in ("/", "/index.html"):
-            self._serve_file(STATIC_DIR / "index.html")
+        if path in ("/chat", "/chat/"):
+            self._serve_file(STATIC_DIR / "public.html")
+        elif path in ("/", "/index.html"):
+            target = "public.html" if self._is_public_only() else "index.html"
+            self._serve_file(STATIC_DIR / target)
         elif path.startswith("/static/"):
             self._serve_static(path[len("/static/"):])
         elif path == "/api/health":
-            self._send_json(200, {"status": "ok", "version": api.labs_registry()["version"]})
+            self._send_json(200, {
+                "status": "ok",
+                "version": api.labs_registry()["version"],
+                "mode": "public" if self._is_public_only() else "research",
+            })
+        elif path == "/api/public/models":
+            self._handle_public_models()
         elif path == "/api/labs":
+            if self._is_public_only():
+                self._send_json(403, {"error": "disabled in public mode"})
+                return
             self._send_json(200, api.labs_registry())
         else:
             self._send_json(404, {"error": f"no such resource: {path}"})
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
+        if path == "/api/public/chat/stream":
+            self._handle_public_chat_stream()
+            return
+        if path == "/api/public/chat/stop":
+            try:
+                body = self._read_json()
+                self._send_json(200, api.stop_generation(body.get("request_id", "")))
+            except (ValueError, TypeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+            return
+        if self._is_public_only():
+            self._send_json(403, {"error": "disabled in public mode"})
+            return
         if path == "/api/chat/stream":
             self._handle_chat_stream()
             return
@@ -270,6 +301,85 @@ class AionHandler(BaseHTTPRequestHandler):
         finally:
             runtime.release_cancel_token(req_id)
 
+    def _resolve_public_project(self):
+        store = api._store()
+        preferred = self._public_project_id()
+        try:
+            return store.open(preferred)
+        except ProjectNotFound:
+            projs = store.list()
+            for p in projs:
+                if runtime.list_public_models(p):
+                    return p
+            if projs:
+                return projs[0]
+            raise
+
+    def _handle_public_models(self) -> None:
+        try:
+            project = self._resolve_public_project()
+            models = runtime.list_public_models(project)
+        except ProjectNotFound:
+            models = []
+        self._send_json(200, {
+            "default_model_id": models[0]["id"] if models else None,
+            "models": models,
+        })
+
+    def _handle_public_chat_stream(self) -> None:
+        """Stateless SSE chat stream for the minimalistic public/investor UI."""
+        import uuid
+        try:
+            body = self._read_json()
+            messages = body.get("messages")
+            if not isinstance(messages, list) or not messages:
+                raise ValueError("messages must be a non-empty list")
+            project = self._resolve_public_project()
+            if not runtime.list_public_models(project):
+                raise AionModelNotFound("No trained AION models are available.")
+        except (ProjectNotFound, AionModelNotFound, GPTNotFound, TokenizerNotFound) as exc:
+            self._send_json(404, {"error": str(exc)})
+            return
+        except (ValueError, TypeError) as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+
+        req_id = str(body.get("request_id") or uuid.uuid4().hex[:10])
+        cancel_ev = runtime.register_cancel_token(req_id)
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+        def emit(event: str, payload: dict) -> None:
+            chunk = (
+                f"event: {event}\n"
+                f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+            ).encode("utf-8")
+            try:
+                self.wfile.write(chunk)
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                cancel_ev.set()
+
+        try:
+            runtime.stream_public_chat(
+                project,
+                model_id=body.get("model_id"),
+                messages=messages,
+                emit=emit,
+                cancel_event=cancel_ev,
+                temperature=float(body.get("temperature", 0.4)),
+                max_new_tokens=int(body.get("max_new_tokens", 192)),
+                request_id=req_id,
+            )
+        except Exception as exc:  # noqa: BLE001
+            emit("error", {"error": str(exc)})
+        finally:
+            runtime.release_cancel_token(req_id)
+
     # ── helpers ────────────────────────────────────────────────────────────────
     def _read_json(self) -> dict:
         length = int(self.headers.get("Content-Length", 0))
@@ -314,14 +424,33 @@ class AionHandler(BaseHTTPRequestHandler):
         return
 
 
-def build_server(host: str = "127.0.0.1", port: int = 7071) -> ThreadingHTTPServer:
-    return ThreadingHTTPServer((host, port), AionHandler)
+def build_server(
+    host: str = "127.0.0.1",
+    port: int = 7071,
+    *,
+    public_only: bool = False,
+    public_project: str = "aion-01",
+) -> ThreadingHTTPServer:
+    httpd = ThreadingHTTPServer((host, port), AionHandler)
+    httpd.public_only = public_only        # type: ignore[attr-defined]
+    httpd.public_project = public_project  # type: ignore[attr-defined]
+    return httpd
 
 
-def serve(host: str = "127.0.0.1", port: int = 7071) -> None:
-    httpd = build_server(host, port)
-    url = f"http://{host}:{httpd.server_address[1]}/"
-    print(f"AION application running at {url}")
+def serve(
+    host: str = "127.0.0.1",
+    port: int = 7071,
+    *,
+    public_only: bool = False,
+    public_project: str = "aion-01",
+) -> None:
+    httpd = build_server(host, port, public_only=public_only, public_project=public_project)
+    base = f"http://{host}:{httpd.server_address[1]}"
+    if public_only:
+        print(f"AION Public Showcase running at {base}/  (internal lab APIs locked)")
+    else:
+        print(f"AION Research OS running at {base}/")
+        print(f"AION Public Showcase running at {base}/chat")
     print("Open it in a browser. Press Ctrl+C to stop.")
     try:
         httpd.serve_forever()
