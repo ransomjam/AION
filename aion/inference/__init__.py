@@ -33,6 +33,8 @@ from .generator import Generator
 from .processors import (
     LogitsProcessor,
     LogitsProcessorList,
+    MinNewTokensProcessor,
+    NoRepeatNGramProcessor,
     RepetitionPenaltyProcessor,
     TemperatureProcessor,
     TopKProcessor,
@@ -59,6 +61,8 @@ __all__ = [
     "TopKProcessor",
     "TopPProcessor",
     "RepetitionPenaltyProcessor",
+    "NoRepeatNGramProcessor",
+    "MinNewTokensProcessor",
     "Sampler",
     "GreedySampler",
     "StochasticSampler",

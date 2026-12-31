@@ -145,6 +145,57 @@ class RepetitionPenaltyProcessor(LogitsProcessor):
         return result
 
 
+class NoRepeatNGramProcessor(LogitsProcessor):
+    """Ban any next token that would repeat an already-generated n-gram.
+
+    Prevents degenerate loops (e.g. repeated code lines or bullet clauses)
+    without altering non-repeating logits. ``ngram_size <= 1`` is a no-op.
+    """
+
+    def __init__(self, ngram_size: int) -> None:
+        if ngram_size < 0:
+            raise ValueError(f"ngram_size must be >= 0, got {ngram_size}")
+        self.ngram_size = int(ngram_size)
+
+    def __call__(self, logits: np.ndarray, generated_ids: list[int]) -> np.ndarray:
+        n = self.ngram_size
+        if n <= 1 or len(generated_ids) < n - 1:
+            return logits
+        prefix = tuple(generated_ids[-(n - 1):])
+        banned: set[int] = set()
+        limit = len(generated_ids) - n + 1
+        for i in range(limit):
+            if tuple(generated_ids[i : i + n - 1]) == prefix:
+                nxt = generated_ids[i + n - 1]
+                if 0 <= nxt < len(logits):
+                    banned.add(nxt)
+        if not banned or len(banned) >= len(logits):
+            return logits
+        result = logits.copy()
+        for tid in banned:
+            result[tid] = _NEG_INF
+        return result
+
+
+class MinNewTokensProcessor(LogitsProcessor):
+    """Suppress stop/EOS token ids until ``min_new_tokens`` have been generated."""
+
+    def __init__(self, min_new_tokens: int, stop_token_ids: list[int]) -> None:
+        if min_new_tokens < 0:
+            raise ValueError(f"min_new_tokens must be >= 0, got {min_new_tokens}")
+        self.min_new_tokens = int(min_new_tokens)
+        self.stop_token_ids = [int(t) for t in stop_token_ids]
+
+    def __call__(self, logits: np.ndarray, generated_ids: list[int]) -> np.ndarray:
+        if self.min_new_tokens <= 0 or len(generated_ids) >= self.min_new_tokens or not self.stop_token_ids:
+            return logits
+        result = logits.copy()
+        for tid in self.stop_token_ids:
+            if 0 <= tid < len(result):
+                result[tid] = _NEG_INF
+        return result
+
+
 class LogitsProcessorList:
     """Applies a sequence of ``LogitsProcessor`` instances in order.
 

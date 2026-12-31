@@ -59,6 +59,10 @@
           const items = lines.map((l) => `<li>${inlineFmt(l.trim().replace(/^[-*]\s+/, ""))}</li>`).join("");
           return `<ul>${items}</ul>`;
         }
+        if (lines.every((l) => /^\d+\.\s+/.test(l.trim()))) {
+          const items = lines.map((l) => `<li>${inlineFmt(l.trim().replace(/^\d+\.\s+/, ""))}</li>`).join("");
+          return `<ol>${items}</ol>`;
+        }
         return `<p>${lines.map(inlineFmt).join("<br>")}</p>`;
       }).join("");
     }).join("");
@@ -156,14 +160,17 @@
     cursor.className = "cursor";
     body.appendChild(cursor);
 
+    const extras = document.createElement("div");
+    extras.className = "asst-extras hidden";
+
     const meta = document.createElement("div");
     meta.className = "msg-meta hidden";
 
-    col.append(body, meta);
+    col.append(body, extras, meta);
     wrap.append(avatar, col);
     thread.appendChild(wrap);
     scrollToBottom();
-    return { body, meta, cursor };
+    return { wrap, body, extras, meta, cursor };
   }
 
   function setStreaming(active) {
@@ -211,7 +218,7 @@
         {
           model_id: state.modelId,
           messages: state.messages,
-          temperature: 0.4,
+          temperature: 0.3,
           max_new_tokens: 192,
         },
         (ev, data) => {
@@ -236,8 +243,45 @@
       }
     } finally {
       if (acc) {
+        const isAbstained = Boolean(finalMeta && finalMeta.abstained);
+        const cal = (finalMeta && finalMeta.calibration) || null;
         slot.body.innerHTML = renderMarkdown(acc);
-        state.messages.push({ role: "assistant", content: acc });
+        if (isAbstained) {
+          slot.wrap.classList.add("is-abstained");
+        }
+        state.messages.push({ role: "assistant", content: acc, abstained: isAbstained });
+
+        // Render clickable domain suggestions & optional raw-probe inspection for abstained turns
+        slot.extras.replaceChildren();
+        let rawBox = null;
+        if (isAbstained && cal && Array.isArray(cal.suggestions) && cal.suggestions.length) {
+          const chips = document.createElement("div");
+          chips.className = "suggest-chips";
+          for (const item of cal.suggestions) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "suggest-chip";
+            btn.textContent = item.label || item.prompt;
+            btn.title = item.prompt || "";
+            btn.onclick = () => sendMessage(item.prompt);
+            chips.appendChild(btn);
+          }
+          slot.extras.appendChild(chips);
+          slot.extras.classList.remove("hidden");
+        }
+        if (isAbstained && finalMeta && finalMeta.raw_preview) {
+          rawBox = document.createElement("div");
+          rawBox.className = "raw-probe hidden";
+          const stats = [];
+          if (cal && cal.mean_raw_entropy != null) stats.push(`entropy ${cal.mean_raw_entropy}`);
+          if (cal && cal.mean_raw_top1 != null) stats.push(`top-1 ${Math.round(cal.mean_raw_top1 * 100)}%`);
+          rawBox.innerHTML =
+            `<div class="raw-probe-head">Raw model probe (withheld by self-awareness guard${stats.length ? " · " + escapeHtml(stats.join(", ")) : ""})</div>` +
+            `<div class="raw-probe-text">${escapeHtml(finalMeta.raw_preview)}</div>`;
+          slot.extras.appendChild(rawBox);
+          slot.extras.classList.remove("hidden");
+        }
+
         const copyBtn = document.createElement("button");
         copyBtn.type = "button";
         copyBtn.className = "copy-btn";
@@ -248,7 +292,24 @@
           setTimeout(() => { copyBtn.textContent = "Copy"; }, 1400);
         };
         slot.meta.replaceChildren();
-        if (finalMeta && finalMeta.metrics) {
+        if (isAbstained && cal && cal.badge) {
+          const badge = document.createElement("span");
+          badge.className = "guard-badge";
+          badge.textContent = cal.badge;
+          slot.meta.appendChild(badge);
+          if (rawBox) {
+            const inspectBtn = document.createElement("button");
+            inspectBtn.type = "button";
+            inspectBtn.className = "copy-btn";
+            inspectBtn.textContent = "Inspect raw output";
+            inspectBtn.onclick = () => {
+              const hidden = rawBox.classList.toggle("hidden");
+              inspectBtn.textContent = hidden ? "Inspect raw output" : "Hide raw output";
+              scrollToBottom();
+            };
+            slot.meta.appendChild(inspectBtn);
+          }
+        } else if (finalMeta && finalMeta.metrics) {
           const m = finalMeta.metrics;
           const info = document.createElement("span");
           info.textContent = `${finalMeta.model_name || "AION"} · ${fmtParams(finalMeta.param_count)} · ${m.tokens_per_sec || 0} tok/s`;
@@ -256,8 +317,14 @@
         }
         slot.meta.appendChild(copyBtn);
         slot.meta.classList.remove("hidden");
-      } else if (slot.cursor && slot.cursor.parentNode) {
-        slot.cursor.remove();
+      } else {
+        if (slot.cursor && slot.cursor.parentNode) slot.cursor.remove();
+        if (!slot.body.textContent.trim()) {
+          slot.wrap.remove();
+          if (state.messages.length && state.messages[state.messages.length - 1].role === "user") {
+            state.messages.pop();
+          }
+        }
       }
       state.requestId = null;
       state.abortController = null;

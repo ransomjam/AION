@@ -1,5 +1,17 @@
 """aion.chat — multi-turn conversation templates, persistence, RAG, and tools."""
 
+from .calibration import (
+    CalibrationConfig,
+    CalibrationDecision,
+    build_self_awareness_decision,
+    detect_language,
+    evaluate_probe,
+    has_language_mismatch,
+    has_repetition_collapse,
+    is_realtime_offline_query,
+    select_clean_context,
+    trim_to_clean_sentence,
+)
 from .rag import ProjectRetriever
 from .sessions import ConversationStore, SessionNotFound
 from .template import (
@@ -20,6 +32,10 @@ from .template import (
 from .tools import ToolDef, ToolRegistry, analyze_indicators, safe_calculate
 
 __all__ = [
+    "CalibrationConfig", "CalibrationDecision",
+    "build_self_awareness_decision", "detect_language", "evaluate_probe",
+    "has_language_mismatch", "has_repetition_collapse",
+    "is_realtime_offline_query", "select_clean_context", "trim_to_clean_sentence",
     "ChatMessage", "ChatTemplate", "DEFAULT_SYSTEM_PROMPT",
     "SYS_TOK", "USER_TOK", "ASST_TOK", "EOT_TOK",
     "THINK_START", "THINK_END", "TOOL_START", "TOOL_END",

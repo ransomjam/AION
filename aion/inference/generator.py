@@ -45,6 +45,8 @@ from aion.nn.tensor import no_grad
 from .config import GenerationConfig
 from .processors import (
     LogitsProcessorList,
+    MinNewTokensProcessor,
+    NoRepeatNGramProcessor,
     RepetitionPenaltyProcessor,
     TemperatureProcessor,
     TopKProcessor,
@@ -67,18 +69,44 @@ def _entropy(probs: np.ndarray) -> float:
     return float(-np.sum(probs * np.log(probs + eps)))
 
 
-def _build_processors(cfg: GenerationConfig) -> LogitsProcessorList:
-    """Construct the logits processor pipeline from a GenerationConfig."""
+def _raw_distribution_stats(logits_np: np.ndarray) -> tuple[float, float]:
+    """Compute true pre-temperature Shannon entropy (nats) and top-1 probability."""
+    shifted = logits_np - float(np.max(logits_np))
+    exps = np.exp(np.clip(shifted, -80.0, 0.0))
+    total = float(np.sum(exps))
+    if total <= 0.0 or not math.isfinite(total):
+        return 0.0, 0.0
+    raw_probs = exps / total
+    return _entropy(raw_probs), float(np.max(raw_probs))
+
+
+def _build_processors(cfg: GenerationConfig, eos_id: int | None = None) -> LogitsProcessorList:
+    """Construct the logits processor pipeline from a GenerationConfig.
+
+    Ordering:
+        min_new_tokens -> repetition_penalty -> no_repeat_ngram
+        -> temperature -> top_k -> top_p
+    Running repetition and n-gram blocking *before* temperature/top-k/top-p
+    ensures alternative tokens are not pruned away before repeated tokens are
+    demoted.
+    """
     pl = LogitsProcessorList()
-    # Ordering: temperature → top-k → top-p → repetition penalty
+    if cfg.min_new_tokens > 0:
+        stop_ids = list(cfg.stop_token_ids or [])
+        if cfg.stop_on_eos and eos_id is not None and eos_id not in stop_ids:
+            stop_ids.append(eos_id)
+        if stop_ids:
+            pl.append(MinNewTokensProcessor(cfg.min_new_tokens, stop_ids))
+    if cfg.repetition_penalty != 1.0:
+        pl.append(RepetitionPenaltyProcessor(cfg.repetition_penalty))
+    if cfg.no_repeat_ngram_size > 1:
+        pl.append(NoRepeatNGramProcessor(cfg.no_repeat_ngram_size))
     if cfg.strategy != "greedy" and cfg.temperature != 1.0:
         pl.append(TemperatureProcessor(cfg.temperature))
     if cfg.top_k > 0:
         pl.append(TopKProcessor(cfg.top_k))
     if cfg.top_p < 1.0:
         pl.append(TopPProcessor(cfg.top_p))
-    if cfg.repetition_penalty != 1.0:
-        pl.append(RepetitionPenaltyProcessor(cfg.repetition_penalty))
     return pl
 
 
@@ -189,7 +217,7 @@ class Generator:
 
         # ── build pipeline (use injected or build from config) ────────────────
         processors = self._processors if self._processors is not None \
-            else _build_processors(config)
+            else _build_processors(config, self.eos_token_id)
         sampler = self._sampler if self._sampler is not None \
             else _build_sampler(config, self._rng)
         stopping = _build_stopping(config, self.eos_token_id)
@@ -229,6 +257,7 @@ class Generator:
                 else:
                     logits_tensor, _ = self.model(context)
                 logits_np = np.asarray(backend.to_host(logits_tensor.data[0, -1, :]), dtype=np.float64).copy()
+                raw_ent, raw_t1 = _raw_distribution_stats(logits_np)
 
                 # Logits processing
                 logits_np = processors(logits_np, generated_ids)
@@ -267,6 +296,8 @@ class Generator:
                     entropy=round(_entropy(probs), 6),
                     top_candidates=candidates,
                     elapsed_ms=round(elapsed_ms, 3),
+                    raw_entropy=round(raw_ent, 6),
+                    raw_top1_prob=round(raw_t1, 6),
                 )
                 steps.append(step_record)
                 generated_ids.append(token_id)
@@ -317,6 +348,10 @@ class Generator:
 
         mean_entropy = float(np.mean([s.entropy for s in steps])) if steps else 0.0
         mean_top1 = float(np.mean([s.prob for s in steps])) if steps else 0.0
+        raw_ents = [s.raw_entropy for s in steps if s.raw_entropy is not None]
+        raw_t1s = [s.raw_top1_prob for s in steps if s.raw_top1_prob is not None]
+        mean_raw_entropy = round(float(np.mean(raw_ents)), 6) if raw_ents else None
+        mean_raw_top1 = round(float(np.mean(raw_t1s)), 6) if raw_t1s else None
         tps = n_generated / generation_time if generation_time > 0 else 0.0
 
         metrics = GenerationMetrics(
@@ -328,6 +363,8 @@ class Generator:
             mean_entropy=round(mean_entropy, 6),
             mean_top1_prob=round(mean_top1, 6),
             stopped_by=stopped_by,
+            mean_raw_entropy=mean_raw_entropy,
+            mean_raw_top1_prob=mean_raw_top1,
         )
 
         result = GenerationResult(

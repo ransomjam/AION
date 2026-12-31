@@ -255,6 +255,24 @@ class ServerSmokeTest(unittest.TestCase):
         self.assertIn("event: token", pub_sse)
         self.assertIn("event: done", pub_sse)
 
+        # Offline real-time query triggers immediate self-awareness abstention with suggestions
+        rt_req = urllib.request.Request(
+            self._url("/api/public/chat/stream"),
+            data=json.dumps({
+                "model_id": mid,
+                "messages": [{"role": "user", "content": "What is the price of Bitcoin today?"}],
+                "max_new_tokens": 16,
+            }).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(rt_req, timeout=10) as resp:
+            self.assertEqual(resp.status, 200)
+            rt_sse = resp.read().decode("utf-8")
+        self.assertIn('"abstained": true', rt_sse)
+        self.assertIn('"offline_realtime"', rt_sse)
+        self.assertIn('"suggestions"', rt_sse)
+
     def test_public_only_mode_locks_internal_routes(self):
         pub_srv = build_server("127.0.0.1", 0, public_only=True, public_project="chatproj")
         pub_port = pub_srv.server_address[1]

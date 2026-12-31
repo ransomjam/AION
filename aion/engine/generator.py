@@ -13,7 +13,13 @@ import numpy as np
 import torch
 
 from aion.inference.config import GenerationConfig
-from aion.inference.generator import _build_processors, _build_sampler, _build_stopping, _entropy
+from aion.inference.generator import (
+    _build_processors,
+    _build_sampler,
+    _build_stopping,
+    _entropy,
+    _raw_distribution_stats,
+)
 from aion.inference.result import GenerationMetrics, GenerationResult, TokenStep
 from aion.inference.streaming import StreamingCallback
 
@@ -60,7 +66,7 @@ class AionGenerator:
             bos = getattr(self.tokenizer, "bos_id", 0)
             prompt_ids = [int(bos)]
 
-        processors = _build_processors(config)
+        processors = _build_processors(config, self.eos_token_id)
         sampler = _build_sampler(config, self._rng)
         stopping = _build_stopping(config, self.eos_token_id)
 
@@ -98,6 +104,7 @@ class AionGenerator:
                     logits_t, _ = self.model(ctx_t)
 
                 logits_np = logits_t[0, -1, :].detach().float().cpu().numpy().astype(np.float64)
+                raw_ent, raw_t1 = _raw_distribution_stats(logits_np)
                 logits_np = processors(logits_np, generated_ids)
                 token_id, probs = sampler.sample(logits_np)
 
@@ -130,6 +137,8 @@ class AionGenerator:
                     entropy=round(_entropy(probs), 6),
                     top_candidates=candidates,
                     elapsed_ms=round(elapsed_ms, 3),
+                    raw_entropy=round(raw_ent, 6),
+                    raw_top1_prob=round(raw_t1, 6),
                 )
                 steps.append(step_record)
                 generated_ids.append(token_id)
@@ -181,6 +190,10 @@ class AionGenerator:
 
         mean_entropy = float(np.mean([s.entropy for s in steps])) if steps else 0.0
         mean_top1 = float(np.mean([s.prob for s in steps])) if steps else 0.0
+        raw_ents = [s.raw_entropy for s in steps if s.raw_entropy is not None]
+        raw_t1s = [s.raw_top1_prob for s in steps if s.raw_top1_prob is not None]
+        mean_raw_entropy = round(float(np.mean(raw_ents)), 6) if raw_ents else None
+        mean_raw_top1 = round(float(np.mean(raw_t1s)), 6) if raw_t1s else None
         tps = n_generated / generation_time if generation_time > 0 else 0.0
 
         metrics = GenerationMetrics(
@@ -192,6 +205,8 @@ class AionGenerator:
             mean_entropy=round(mean_entropy, 6),
             mean_top1_prob=round(mean_top1, 6),
             stopped_by=stopped_by,
+            mean_raw_entropy=mean_raw_entropy,
+            mean_raw_top1_prob=mean_raw_top1,
         )
 
         result = GenerationResult(

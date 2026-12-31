@@ -46,6 +46,8 @@ class TokenStep:
     entropy: float
     top_candidates: list[dict]   # [{token_id, token_str, prob}]
     elapsed_ms: float
+    raw_entropy: float | None = None
+    raw_top1_prob: float | None = None
 
 
 @dataclass
@@ -59,6 +61,8 @@ class GenerationMetrics:
     mean_entropy: float
     mean_top1_prob: float
     stopped_by: str              # "max_new_tokens" | "stop_sequence" | "eos" | "max_context"
+    mean_raw_entropy: float | None = None
+    mean_raw_top1_prob: float | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)

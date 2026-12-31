@@ -22,11 +22,19 @@ from typing import Callable
 import numpy as np
 
 from aion.chat import (
+    CalibrationConfig,
+    CalibrationDecision,
     ChatTemplate,
     ConversationStore,
     DEFAULT_SYSTEM_PROMPT,
     ProjectRetriever,
     ToolRegistry,
+    build_self_awareness_decision,
+    evaluate_probe,
+    has_repetition_collapse,
+    is_realtime_offline_query,
+    select_clean_context,
+    trim_to_clean_sentence,
 )
 from aion.datasets.store import DatasetStore
 from aion.engine import AionGenerator, AionModelNotFound, AionModelStore, ARCHITECTURE as AION_LM_ARCH
@@ -260,6 +268,8 @@ def run_chat_turn(
         top_k=int(top_k) if eff_strategy != "greedy" else 0,
         top_p=float(top_p) if eff_strategy != "greedy" else 1.0,
         repetition_penalty=float(repetition_penalty),
+        no_repeat_ngram_size=4,
+        min_new_tokens=1,
         max_new_tokens=max(1, min(int(max_new_tokens), max(16, max_ctx - 8))),
         max_context_len=max_ctx,
         stop_sequences=ChatTemplate.stop_sequences(),
@@ -373,6 +383,155 @@ def list_public_models(project) -> list[dict]:
     return out
 
 
+class _CalibratedPublicCallback(StreamingCallback):
+    """Two-phase streaming callback with neural-uncertainty self-awareness.
+
+    Phase 1 buffers the first ``probe_tokens`` steps while measuring raw
+    pre-temperature Shannon entropy & top-1 probability. If the model is
+    confident, the buffer flushes immediately and subsequent tokens stream live;
+    if uncertain or looping, generation stops early so AION responds with
+    honest self-awareness instead of hallucinating.
+    """
+
+    def __init__(
+        self,
+        emit: Callable[[str, dict], None],
+        cancel_event: threading.Event,
+        *,
+        user_text: str,
+        vocab_size: int,
+        model_name: str,
+        param_count: int,
+        cal_cfg: CalibrationConfig,
+    ) -> None:
+        self._emit = emit
+        self._cancel = cancel_event
+        self._user_text = user_text
+        self._vocab_size = vocab_size
+        self._model_name = model_name
+        self._param_count = param_count
+        self._cfg = cal_cfg
+
+        self._buffer: list[tuple[int, str, object]] = []
+        self._probe_entropies: list[float] = []
+        self._probe_top1s: list[float] = []
+        self._window_entropies: list[float] = []
+        self._window_top1s: list[float] = []
+        self._all_text_parts: list[str] = []
+
+        self.flushed: bool = False
+        self.abstained: bool = False
+        self.midstream_cut: bool = False
+        self.stop_early: bool = False
+        self.decision: CalibrationDecision | None = None
+
+    def _emit_step(self, token_id: int, token_str: str, step) -> None:
+        if token_str:
+            self._emit("token", {
+                "token": token_str,
+                "token_id": token_id,
+                "step": step.step,
+                "prob": step.prob,
+                "elapsed_ms": step.elapsed_ms,
+            })
+
+    def _flush_buffer(self) -> None:
+        if self.flushed:
+            return
+        self.flushed = True
+        for tid, tstr, st in self._buffer:
+            self._emit_step(tid, tstr, st)
+        self._buffer.clear()
+
+    def on_token(self, token_id: int, token_str: str, step) -> None:
+        if self.stop_early:
+            return
+        self._all_text_parts.append(token_str or "")
+        r_ent = getattr(step, "raw_entropy", None)
+        r_t1 = getattr(step, "raw_top1_prob", None)
+
+        if not self.flushed:
+            self._buffer.append((token_id, token_str, step))
+            if r_ent is not None:
+                self._probe_entropies.append(float(r_ent))
+            if r_t1 is not None:
+                self._probe_top1s.append(float(r_t1))
+
+            if len(self._buffer) >= self._cfg.probe_tokens:
+                probe_text = "".join(self._all_text_parts)
+                dec = evaluate_probe(
+                    self._user_text,
+                    probe_text,
+                    raw_entropies=self._probe_entropies,
+                    raw_top1s=self._probe_top1s,
+                    vocab_size=self._vocab_size,
+                    model_name=self._model_name,
+                    param_count=self._param_count,
+                    config=self._cfg,
+                )
+                self.decision = dec
+                if dec.abstain:
+                    self.abstained = True
+                    self.stop_early = True
+                    return
+                self._flush_buffer()
+            return
+
+        # Phase 2: already streaming live — emit and monitor for drift / loops
+        self._emit_step(token_id, token_str, step)
+        if r_ent is not None:
+            self._window_entropies.append(float(r_ent))
+            if len(self._window_entropies) > self._cfg.midstream_window:
+                self._window_entropies.pop(0)
+        if r_t1 is not None:
+            self._window_top1s.append(float(r_t1))
+            if len(self._window_top1s) > self._cfg.midstream_window:
+                self._window_top1s.pop(0)
+
+        full_so_far = "".join(self._all_text_parts)
+        if has_repetition_collapse(full_so_far):
+            self.midstream_cut = True
+            self.stop_early = True
+            return
+
+        if (
+            self._cfg.enabled
+            and self._vocab_size >= self._cfg.min_vocab_for_entropy_gate
+            and len(self._window_entropies) >= self._cfg.midstream_window
+            and len(self._window_top1s) >= self._cfg.midstream_window
+        ):
+            w_ent = sum(self._window_entropies) / len(self._window_entropies)
+            w_t1 = sum(self._window_top1s) / len(self._window_top1s)
+            if w_ent >= self._cfg.midstream_max_entropy and w_t1 < self._cfg.midstream_min_top1:
+                self.midstream_cut = True
+                self.stop_early = True
+
+    def finalize_short_probe(self) -> CalibrationDecision:
+        """Evaluate buffered output if generation ended before ``probe_tokens``."""
+        if self.decision is not None:
+            return self.decision
+        probe_text = "".join(self._all_text_parts)
+        dec = evaluate_probe(
+            self._user_text,
+            probe_text,
+            raw_entropies=self._probe_entropies,
+            raw_top1s=self._probe_top1s,
+            vocab_size=self._vocab_size,
+            model_name=self._model_name,
+            param_count=self._param_count,
+            config=self._cfg,
+        )
+        self.decision = dec
+        if dec.abstain:
+            self.abstained = True
+        else:
+            self._flush_buffer()
+        return dec
+
+    def should_stop(self) -> bool:
+        return self._cancel.is_set() or self.stop_early
+
+
 def stream_public_chat(
     project,
     *,
@@ -380,11 +539,12 @@ def stream_public_chat(
     messages: list[dict],
     emit: Callable[[str, dict], None],
     cancel_event: threading.Event,
-    temperature: float = 0.4,
+    temperature: float = 0.3,
     max_new_tokens: int = 192,
     request_id: str | None = None,
+    calibration: CalibrationConfig | None = None,
 ) -> dict:
-    """Stateless, disk-safe SSE chat generation for public & investor visitors."""
+    """Stateless, disk-safe SSE chat generation with epistemic self-awareness."""
     public_models = list_public_models(project)
     if not public_models:
         raise AionModelNotFound("No trained AION models are available yet.")
@@ -392,31 +552,62 @@ def stream_public_chat(
     allowed_ids = {m["id"] for m in public_models}
     target_id = model_id if (model_id and model_id in allowed_ids) else public_models[0]["id"]
 
-    # Sanitize and cap untrusted external history
-    clean_msgs: list[dict] = []
-    for item in (messages or [])[-10:]:
-        if not isinstance(item, dict):
-            continue
-        role = item.get("role")
-        content = str(item.get("content") or "").strip()
-        if role in ("user", "assistant") and content:
-            clean_msgs.append({"role": role, "content": content[:2000]})
-    if not clean_msgs or clean_msgs[-1]["role"] != "user":
-        raise ValueError("Please enter a message.")
-
     req_id = request_id or uuid.uuid4().hex[:10]
     model, tokenizer, manifest, arch = load_model_bundle(project, target_id)
-    generator = build_generator(model, tokenizer, arch)
+    model_name = manifest.get("name", target_id)
+    param_count = int(manifest.get("param_count") or 0)
+    cfg_dict = manifest.get("config") or {}
+    max_ctx = int(cfg_dict.get("max_seq_len", 512))
+    vocab_size = int(cfg_dict.get("vocab_size") or getattr(tokenizer, "vocab_size", 0) or 0)
+    cal_cfg = calibration if calibration is not None else CalibrationConfig()
+
+    # Smart context isolation prevents abstained/unrelated turns from bleeding across topics
+    clean_msgs = select_clean_context(messages or [], param_count=param_count)
+    if not clean_msgs or clean_msgs[-1]["role"] != "user":
+        raise ValueError("Please enter a message.")
+    user_text = clean_msgs[-1]["content"]
 
     emit("start", {
         "request_id": req_id,
         "model_id": target_id,
-        "model_name": manifest.get("name", target_id),
-        "param_count": int(manifest.get("param_count") or 0),
+        "model_name": model_name,
+        "param_count": param_count,
         "architecture": arch,
     })
 
-    max_ctx = int(manifest.get("config", {}).get("max_seq_len", 512))
+    # Fast offline self-awareness for live/real-time external queries (weather, prices, scores)
+    if cal_cfg.enabled and is_realtime_offline_query(user_text):
+        dec = build_self_awareness_decision(
+            user_text,
+            reason="offline_realtime",
+            model_name=model_name,
+            param_count=param_count,
+        )
+        emit("token", {"token": dec.message, "token_id": -1, "step": 0, "prob": 1.0, "elapsed_ms": 0.0})
+        payload = {
+            "request_id": req_id,
+            "model_id": target_id,
+            "model_name": model_name,
+            "param_count": param_count,
+            "content": dec.message,
+            "abstained": True,
+            "calibration": dec.to_dict(),
+            "raw_preview": "",
+            "metrics": {
+                "prompt_tokens": 0,
+                "generated_tokens": 0,
+                "total_tokens": 0,
+                "generation_time_s": 0.0,
+                "tokens_per_sec": 0.0,
+                "mean_entropy": 0.0,
+                "mean_top1_prob": 1.0,
+                "stopped_by": "offline_realtime",
+            },
+        }
+        emit("done", payload)
+        return payload
+
+    generator = build_generator(model, tokenizer, arch)
     eff_temp = max(0.05, min(1.2, float(temperature)))
     eff_max_new = max(16, min(int(max_new_tokens), 320, max(16, max_ctx - 16)))
     eff_strategy = "greedy" if eff_temp <= 0.05 else "top_p"
@@ -426,7 +617,9 @@ def stream_public_chat(
         temperature=eff_temp,
         top_k=40 if eff_strategy != "greedy" else 0,
         top_p=0.9 if eff_strategy != "greedy" else 1.0,
-        repetition_penalty=1.15,
+        repetition_penalty=1.18,
+        no_repeat_ngram_size=4,
+        min_new_tokens=3,
         max_new_tokens=eff_max_new,
         max_context_len=max_ctx,
         stop_sequences=ChatTemplate.stop_sequences(),
@@ -440,17 +633,69 @@ def stream_public_chat(
         system_prompt=DEFAULT_SYSTEM_PROMPT,
         add_generation_prompt=True,
     )
-    cb = _EventStreamCallback(emit, cancel_event)
+    cb = _CalibratedPublicCallback(
+        emit,
+        cancel_event,
+        user_text=user_text,
+        vocab_size=vocab_size,
+        model_name=model_name,
+        param_count=param_count,
+        cal_cfg=cal_cfg,
+    )
     result = generator.generate(prompt, gen_cfg, callback=cb)
+
+    # If generation finished before the probe window filled (and wasn't manually cancelled), finalize now
+    if not cb.flushed and not cb.abstained and not cancel_event.is_set():
+        cb.finalize_short_probe()
 
     raw = tokenizer.decode(result.generated_ids, skip_special_tokens=False)
     parsed = ChatTemplate.parse_assistant_output(raw)
+    raw_content = parsed["content"] or result.generated_text.strip()
+
+    if cb.abstained and cb.decision is not None:
+        dec = cb.decision
+        emit("token", {"token": dec.message, "token_id": -1, "step": 0, "prob": 1.0, "elapsed_ms": 0.0})
+        payload = {
+            "request_id": req_id,
+            "model_id": target_id,
+            "model_name": model_name,
+            "param_count": param_count,
+            "content": dec.message,
+            "abstained": True,
+            "calibration": dec.to_dict(),
+            "raw_preview": raw_content[:260],
+            "metrics": result.metrics.to_dict(),
+        }
+        emit("done", payload)
+        return payload
+
+    # Confident reply: trim incomplete trailing sentence if stopped mid-thought
+    final_content = raw_content
+    if cb.midstream_cut or result.metrics.stopped_by == "max_new_tokens":
+        final_content = trim_to_clean_sentence(final_content)
+
+    dec_dict = (
+        cb.decision.to_dict()
+        if cb.decision is not None
+        else {
+            "abstained": False,
+            "reason": "confident",
+            "mean_raw_entropy": result.metrics.mean_raw_entropy,
+            "mean_raw_top1": result.metrics.mean_raw_top1_prob,
+            "language": "en",
+            "badge": "",
+            "suggestions": [],
+        }
+    )
     payload = {
         "request_id": req_id,
         "model_id": target_id,
-        "model_name": manifest.get("name", target_id),
-        "param_count": int(manifest.get("param_count") or 0),
-        "content": parsed["content"] or result.generated_text.strip(),
+        "model_name": model_name,
+        "param_count": param_count,
+        "content": final_content,
+        "abstained": False,
+        "calibration": dec_dict,
+        "raw_preview": "",
         "metrics": result.metrics.to_dict(),
     }
     emit("done", payload)

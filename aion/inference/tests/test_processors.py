@@ -2,6 +2,8 @@ import unittest
 import numpy as np
 from aion.inference.processors import (
     LogitsProcessorList,
+    MinNewTokensProcessor,
+    NoRepeatNGramProcessor,
     RepetitionPenaltyProcessor,
     TemperatureProcessor,
     TopKProcessor,
@@ -178,6 +180,32 @@ class TestLogitsProcessorList(unittest.TestCase):
         pl = LogitsProcessorList()
         pl.append(TemperatureProcessor(0.5))
         self.assertEqual(len(pl), 1)
+
+
+class TestNoRepeatNGramAndMinTokens(unittest.TestCase):
+
+    def test_blocks_repeated_trigram(self):
+        proc = NoRepeatNGramProcessor(3)
+        logits = np.array([1.0, 2.0, 5.0, 3.0])
+        # Sequence [0, 1, 2, 0, 1] -> prefix (0, 1) already followed by 2
+        result = proc(logits, [0, 1, 2, 0, 1])
+        self.assertAlmostEqual(result[2], _NEG_INF)
+        self.assertAlmostEqual(result[3], 3.0)
+
+    def test_noop_when_ngram_disabled(self):
+        proc = NoRepeatNGramProcessor(0)
+        logits = np.array([1.0, 2.0, 3.0])
+        np.testing.assert_array_equal(proc(logits, [0, 1, 0, 1]), logits)
+
+    def test_min_new_tokens_suppresses_stop_ids(self):
+        proc = MinNewTokensProcessor(3, [0, 2])
+        logits = np.array([10.0, 1.0, 9.0, 2.0])
+        res_early = proc(logits, [1])
+        self.assertAlmostEqual(res_early[0], _NEG_INF)
+        self.assertAlmostEqual(res_early[2], _NEG_INF)
+        self.assertAlmostEqual(res_early[3], 2.0)
+        res_ready = proc(logits, [1, 3, 1])
+        np.testing.assert_array_equal(res_ready, logits)
 
 
 if __name__ == "__main__":

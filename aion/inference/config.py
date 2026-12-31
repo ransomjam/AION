@@ -28,6 +28,8 @@ class GenerationConfig:
 
     # ── logits processing ─────────────────────────────────────────────────────
     repetition_penalty: float = 1.0   # 1.0 = disabled
+    no_repeat_ngram_size: int = 0     # 0 = disabled; >1 blocks repeated n-grams
+    min_new_tokens: int = 0           # 0 = disabled; suppresses early EOS/EOT
 
     # ── stopping ──────────────────────────────────────────────────────────────
     max_new_tokens: int = 128
@@ -62,6 +64,10 @@ class GenerationConfig:
             raise ValueError(f"top_p must be in (0, 1], got {self.top_p}")
         if self.repetition_penalty <= 0.0:
             raise ValueError(f"repetition_penalty must be > 0, got {self.repetition_penalty}")
+        if self.no_repeat_ngram_size < 0:
+            raise ValueError(f"no_repeat_ngram_size must be >= 0, got {self.no_repeat_ngram_size}")
+        if self.min_new_tokens < 0:
+            raise ValueError(f"min_new_tokens must be >= 0, got {self.min_new_tokens}")
         if self.max_new_tokens <= 0:
             raise ValueError(f"max_new_tokens must be > 0, got {self.max_new_tokens}")
         if self.max_context_len <= 0:
