@@ -12,9 +12,10 @@ import re
 from collections import Counter
 from pathlib import Path
 
+from aion.chat.knowledge import SovereignKnowledgeBase, normalize_for_retrieval
 from aion.datasets.store import DatasetStore
 
-_WORD_RE = re.compile(r"[a-zA-Z0-9_.\-]{2,}")
+_WORD_RE = re.compile(r"[a-z0-9_.\-]{2,}")
 _STOPWORDS = frozenset({
     "the", "and", "for", "that", "this", "with", "from", "are", "was", "were",
     "have", "has", "had", "not", "but", "what", "when", "where", "which", "who",
@@ -25,7 +26,8 @@ _STOPWORDS = frozenset({
 
 
 def _terms(text: str) -> list[str]:
-    return [w.lower() for w in _WORD_RE.findall(text) if w.lower() not in _STOPWORDS]
+    norm = normalize_for_retrieval(text)
+    return [w for w in _WORD_RE.findall(norm) if w not in _STOPWORDS]
 
 
 class ProjectRetriever:
@@ -42,6 +44,8 @@ class ProjectRetriever:
         top_k: int = 3,
         max_excerpt_chars: int = 420,
         max_docs_per_dataset: int = 500,
+        include_sovereign_kb: bool = False,
+        kb_min_score: float = 2.0,
     ) -> list[dict]:
         """Return up to ``top_k`` BM25-ranked excerpts matching ``query``."""
         q_terms = _terms(query)
@@ -76,34 +80,39 @@ class ProjectRetriever:
                         df[t] += 1
                     docs.append((ds.id, doc_id, text, tf, len(toks)))
 
-        if not docs or total_docs == 0:
-            return []
+        results: list[dict] = []
+        if docs and total_docs > 0:
+            avgdl = max(1.0, total_len / total_docs)
+            k1, b = 1.5, 0.75
+            scored: list[tuple[float, str, int, str]] = []
 
-        avgdl = max(1.0, total_len / total_docs)
-        k1, b = 1.5, 0.75
-        scored: list[tuple[float, str, int, str]] = []
+            for ds_id, doc_id, text, tf, dl in docs:
+                score = 0.0
+                for t in q_terms:
+                    f = tf.get(t, 0)
+                    if f == 0:
+                        continue
+                    idf = math.log(1.0 + (total_docs - df[t] + 0.5) / (df[t] + 0.5))
+                    score += idf * (f * (k1 + 1.0)) / (f + k1 * (1.0 - b + b * dl / avgdl))
+                if score > 0:
+                    scored.append((score, ds_id, doc_id, text))
 
-        for ds_id, doc_id, text, tf, dl in docs:
-            score = 0.0
-            for t in q_terms:
-                f = tf.get(t, 0)
-                if f == 0:
-                    continue
-                idf = math.log(1.0 + (total_docs - df[t] + 0.5) / (df[t] + 0.5))
-                score += idf * (f * (k1 + 1.0)) / (f + k1 * (1.0 - b + b * dl / avgdl))
-            if score > 0:
-                scored.append((score, ds_id, doc_id, text))
+            scored.sort(key=lambda item: item[0], reverse=True)
+            for score, ds_id, doc_id, text in scored[:top_k]:
+                excerpt = _best_excerpt(text, q_terms, max_chars=max_excerpt_chars)
+                results.append({
+                    "dataset_id": ds_id,
+                    "doc_id": doc_id,
+                    "score": round(score, 4),
+                    "excerpt": excerpt,
+                })
 
-        scored.sort(key=lambda item: item[0], reverse=True)
-        results = []
-        for score, ds_id, doc_id, text in scored[:top_k]:
-            excerpt = _best_excerpt(text, q_terms, max_chars=max_excerpt_chars)
-            results.append({
-                "dataset_id": ds_id,
-                "doc_id": doc_id,
-                "score": round(score, 4),
-                "excerpt": excerpt,
-            })
+        if include_sovereign_kb:
+            kb_hits = SovereignKnowledgeBase().search(query, top_k=top_k, min_score=kb_min_score)
+            results.extend(kb_hits)
+            results.sort(key=lambda h: float(h.get("score", 0.0)), reverse=True)
+            results = results[:top_k]
+
         return results
 
     @staticmethod

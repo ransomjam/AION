@@ -248,7 +248,7 @@ def run_chat_turn(
     rag_context = ""
     retriever = ProjectRetriever(project.data_dir())
     if use_rag:
-        citations = retriever.search(user_message, top_k=3)
+        citations = retriever.search(user_message, top_k=3, include_sovereign_kb=True)
         if citations:
             rag_context = ProjectRetriever.format_context(citations)
             emit("citations", {"citations": citations})
@@ -628,10 +628,28 @@ def stream_public_chat(
         use_kv_cache=True,
     )
 
+    # Automatic Sovereign RAG grounding for RAG-trained checkpoints (v2+ / rag_trained)
+    rag_grounded = bool(
+        (manifest.get("params") or {}).get("rag_trained")
+        or "v2" in model_name.lower()
+        or "rag" in model_name.lower()
+    )
+    citations: list[dict] = []
+    rag_context = ""
+    if rag_grounded:
+        retriever = ProjectRetriever(project.data_dir())
+        citations = retriever.search(
+            user_text, top_k=2, include_sovereign_kb=True, kb_min_score=2.0
+        )
+        if citations:
+            rag_context = ProjectRetriever.format_context(citations)
+            emit("citations", {"citations": citations})
+
     prompt = ChatTemplate.render_prompt(
         clean_msgs,
         system_prompt=DEFAULT_SYSTEM_PROMPT,
         add_generation_prompt=True,
+        rag_context=rag_context,
     )
     cb = _CalibratedPublicCallback(
         emit,
@@ -695,6 +713,7 @@ def stream_public_chat(
         "content": final_content,
         "abstained": False,
         "calibration": dec_dict,
+        "citations": citations,
         "raw_preview": "",
         "metrics": result.metrics.to_dict(),
     }

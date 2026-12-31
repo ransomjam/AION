@@ -12,6 +12,15 @@ from .calibration import (
     select_clean_context,
     trim_to_clean_sentence,
 )
+from .knowledge import (
+    KNOWLEDGE_CARDS,
+    KnowledgeCard,
+    SovereignKnowledgeBase,
+    generate_paraphrase_sft,
+    generate_rag_sft,
+    generate_self_awareness_dpo,
+    normalize_for_retrieval,
+)
 from .rag import ProjectRetriever
 from .sessions import ConversationStore, SessionNotFound
 from .template import (
@@ -42,5 +51,8 @@ __all__ = [
     "TOOL_RES_START", "TOOL_RES_END",
     "ConversationStore", "SessionNotFound",
     "ProjectRetriever",
+    "KNOWLEDGE_CARDS", "KnowledgeCard", "SovereignKnowledgeBase",
+    "generate_paraphrase_sft", "generate_rag_sft", "generate_self_awareness_dpo",
+    "normalize_for_retrieval",
     "ToolDef", "ToolRegistry", "safe_calculate", "analyze_indicators",
 ]

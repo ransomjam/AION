@@ -319,11 +319,13 @@ class CalibrationConfig:
 
     enabled: bool = True
     probe_tokens: int = 16
-    max_probe_entropy: float = 2.05
-    min_probe_top1: float = 0.59
+    max_probe_entropy: float = 2.42
+    min_probe_top1: float = 0.53
+    borderline_entropy: float = 2.22
+    borderline_top1: float = 0.56
     midstream_window: int = 20
-    midstream_max_entropy: float = 2.65
-    midstream_min_top1: float = 0.46
+    midstream_max_entropy: float = 2.70
+    midstream_min_top1: float = 0.45
     min_vocab_for_entropy_gate: int = 512
 
 
@@ -553,7 +555,12 @@ def evaluate_probe(
 
     # Apply neural entropy / top-1 calibration gate for real-vocab models
     if vocab_size >= cfg.min_vocab_for_entropy_gate and mean_ent is not None and mean_t1 is not None:
-        if mean_ent >= cfg.max_probe_entropy or mean_t1 < cfg.min_probe_top1:
+        is_uncertain = (
+            mean_ent >= cfg.max_probe_entropy
+            or mean_t1 < cfg.min_probe_top1
+            or (mean_ent >= cfg.borderline_entropy and mean_t1 < cfg.borderline_top1)
+        )
+        if is_uncertain:
             return build_self_awareness_decision(
                 user_text,
                 reason="low_confidence",

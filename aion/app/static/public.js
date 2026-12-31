@@ -312,7 +312,10 @@
         } else if (finalMeta && finalMeta.metrics) {
           const m = finalMeta.metrics;
           const info = document.createElement("span");
-          info.textContent = `${finalMeta.model_name || "AION"} · ${fmtParams(finalMeta.param_count)} · ${m.tokens_per_sec || 0} tok/s`;
+          const ragTag = Array.isArray(finalMeta.citations) && finalMeta.citations.length
+            ? " · Grounded RAG"
+            : "";
+          info.textContent = `${finalMeta.model_name || "AION"} · ${fmtParams(finalMeta.param_count)} · ${m.tokens_per_sec || 0} tok/s${ragTag}`;
           slot.meta.appendChild(info);
         }
         slot.meta.appendChild(copyBtn);

@@ -117,9 +117,16 @@ def _log_progress(frac: float, msg: str) -> None:
 
 
 def _load_or_train_chat_tokenizer(
-    project, vocab_size: int, corpus_texts: list[str], *, retrain: bool = False
+    project,
+    vocab_size: int,
+    corpus_texts: list[str],
+    *,
+    retrain: bool = False,
+    preferred_id: str | None = None,
 ) -> tuple[ByteLevelBPETokenizer, dict]:
     ts = TokenizerStore(project.dir("tokenizers"))
+    if not retrain and preferred_id and ts.exists(preferred_id):
+        return ts.load(preferred_id), ts.open_manifest(preferred_id)
     if not retrain:
         for m in ts.list():
             specials = m.get("special_tokens", [])
@@ -266,17 +273,30 @@ def main() -> None:
             if line.strip()
         ]
 
-        # 2. Tokenizer
+        # 2. Tokenizer (prefer exact parent tokenizer when fine-tuning --from-model)
+        preferred_tok_id = None
+        if args.from_model:
+            ms_tmp = AionModelStore(project.dir("models"))
+            if ms_tmp.exists(args.from_model):
+                preferred_tok_id = ms_tmp.open_manifest(args.from_model).get("tokenizer_id")
         corpus_texts = _collect_project_texts(project, sft_raw)
         if is_master:
             tok, tok_manifest = _load_or_train_chat_tokenizer(
-                project, vocab_size, corpus_texts, retrain=args.retrain_tokenizer
+                project,
+                vocab_size,
+                corpus_texts,
+                retrain=args.retrain_tokenizer,
+                preferred_id=preferred_tok_id,
             )
         if world_size > 1:
             dist.barrier()
             if not is_master:
                 tok, tok_manifest = _load_or_train_chat_tokenizer(
-                    project, vocab_size, corpus_texts, retrain=False
+                    project,
+                    vocab_size,
+                    corpus_texts,
+                    retrain=False,
+                    preferred_id=preferred_tok_id,
                 )
         if args.stage == "tokenizer":
             return

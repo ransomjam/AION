@@ -33,6 +33,11 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import cyber_reasoning
+from aion.chat.knowledge import (
+    generate_paraphrase_sft,
+    generate_rag_sft,
+    generate_self_awareness_dpo,
+)
 from aion.chat.template import DEFAULT_SYSTEM_PROMPT
 from aion.workspace.store import ProjectStore
 
@@ -533,16 +538,44 @@ def _cyber_example_to_dpo(ex: cyber_reasoning.ReasoningExample, rng: random.Rand
     }
 
 
+_OPEN_CHAT_BLOCKLIST = (
+    "openai", "chatgpt", "gpt-4", "gpt-3", "anthropic", "claude", "meta ai",
+    "llama", "gemini", "mistral", "as an ai language model",
+    "pretend you are", "act as a ", "roleplay", "write a fictional story",
+    "i am a creative and thoughtful", "create a moment",
+)
+
+
+def _is_clean_open_chat(msgs: list[dict]) -> bool:
+    """Filter out noisy roleplay, third-party identity leaks, and truncated dumps."""
+    if not (2 <= len(msgs) <= 6) or msgs[0]["role"] != "user":
+        return False
+    total_chars = 0
+    for m in msgs:
+        txt = m["content"]
+        low = txt.lower()
+        if any(bad in low for bad in _OPEN_CHAT_BLOCKLIST):
+            return False
+        if m["role"] == "user" and not (4 <= len(txt) <= 500):
+            return False
+        if m["role"] == "assistant" and not (25 <= len(txt) <= 1100):
+            return False
+        total_chars += len(txt)
+    return total_chars <= 2200
+
+
 def _stream_open_chat_sft(limit: int) -> list[dict]:
-    """Stream clean open-license multi-turn chats (HuggingFaceTB/smoltalk)."""
+    """Stream quality-filtered open-license multi-turn chats (HuggingFaceTB/smoltalk)."""
     try:
         from datasets import load_dataset
     except ImportError as exc:
         raise SystemExit("Install HuggingFace datasets first: pip install datasets") from exc
-    print(f"Streaming up to {limit:,} open-license SFT chats (HuggingFaceTB/smoltalk)...", flush=True)
+    print(f"Streaming up to {limit:,} quality-filtered open SFT chats (HuggingFaceTB/smoltalk)...", flush=True)
     ds = load_dataset("HuggingFaceTB/smoltalk", "all", split="train", streaming=True)
     out: list[dict] = []
+    scanned = 0
     for row in ds:
+        scanned += 1
         msgs = row.get("messages") or []
         clean = []
         for m in msgs:
@@ -550,27 +583,31 @@ def _stream_open_chat_sft(limit: int) -> list[dict]:
             content = (m.get("content") or "").strip()
             if role in ("user", "assistant") and content:
                 clean.append({"role": role, "content": content})
-        if len(clean) >= 2 and clean[0]["role"] == "user" and any(m["role"] == "assistant" for m in clean):
+        if _is_clean_open_chat(clean) and any(m["role"] == "assistant" for m in clean):
             out.append({
                 "source": "smoltalk",
                 "messages": [{"role": "system", "content": DEFAULT_SYSTEM_PROMPT}] + clean,
             })
             if len(out) >= limit:
                 break
-    print(f"  collected {len(out):,} open SFT conversations", flush=True)
+        if scanned >= max(limit * 8, 50000):
+            break
+    print(f"  collected {len(out):,} clean open SFT conversations (scanned {scanned:,})", flush=True)
     return out
 
 
 def _stream_open_chat_dpo(limit: int) -> list[dict]:
-    """Stream clean open-license preference pairs (UltraFeedback binarized)."""
+    """Stream quality-filtered open-license preference pairs (UltraFeedback binarized)."""
     try:
         from datasets import load_dataset
     except ImportError as exc:
         raise SystemExit("Install HuggingFace datasets first: pip install datasets") from exc
-    print(f"Streaming up to {limit:,} open-license DPO pairs (UltraFeedback)...", flush=True)
+    print(f"Streaming up to {limit:,} quality-filtered open DPO pairs (UltraFeedback)...", flush=True)
     ds = load_dataset("argilla/ultrafeedback-binarized-preferences-cleaned", split="train", streaming=True)
     out: list[dict] = []
+    scanned = 0
     for row in ds:
+        scanned += 1
         chosen_msgs = row.get("chosen") or []
         rejected_msgs = row.get("rejected") or []
         if len(chosen_msgs) < 2 or len(rejected_msgs) < 2:
@@ -578,19 +615,27 @@ def _stream_open_chat_dpo(limit: int) -> list[dict]:
         prompt = (chosen_msgs[0].get("content") or "").strip()
         chosen = (chosen_msgs[-1].get("content") or "").strip()
         rejected = (rejected_msgs[-1].get("content") or "").strip()
-        if prompt and chosen and rejected and chosen != rejected:
-            out.append({
-                "source": "ultrafeedback",
-                "prompt_messages": [
-                    {"role": "system", "content": DEFAULT_SYSTEM_PROMPT},
-                    {"role": "user", "content": prompt},
-                ],
-                "chosen": chosen,
-                "rejected": rejected,
-            })
-            if len(out) >= limit:
-                break
-    print(f"  collected {len(out):,} open DPO preference pairs", flush=True)
+        if not (prompt and chosen and rejected and chosen != rejected):
+            continue
+        if not (8 <= len(prompt) <= 500 and 25 <= len(chosen) <= 1100 and 15 <= len(rejected) <= 1100):
+            continue
+        low_blob = f"{prompt}\n{chosen}".lower()
+        if any(bad in low_blob for bad in _OPEN_CHAT_BLOCKLIST):
+            continue
+        out.append({
+            "source": "ultrafeedback",
+            "prompt_messages": [
+                {"role": "system", "content": DEFAULT_SYSTEM_PROMPT},
+                {"role": "user", "content": prompt},
+            ],
+            "chosen": chosen,
+            "rejected": rejected,
+        })
+        if len(out) >= limit:
+            break
+        if scanned >= max(limit * 8, 25000):
+            break
+    print(f"  collected {len(out):,} clean open DPO preference pairs (scanned {scanned:,})", flush=True)
     return out
 
 
@@ -599,6 +644,8 @@ def build_chat_datasets(
     *,
     cyber_count: int = 160,
     dpo_cyber_count: int = 36,
+    rag_count: int | None = None,
+    paraphrase_reps: int | None = None,
     include_open_chat: bool = False,
     open_sft_count: int = 40000,
     open_dpo_count: int = 8000,
@@ -618,7 +665,19 @@ def build_chat_datasets(
         )
 
     sft_records: list[dict] = []
-    core_reps = 40 if include_open_chat else 10
+
+    # 1. Diverse paraphrased sovereign knowledge, capabilities, & honest self-awareness
+    eff_para_reps = paraphrase_reps if paraphrase_reps is not None else (12 if include_open_chat else 3)
+    para_sft = generate_paraphrase_sft(seed=seed, reps=eff_para_reps)
+    sft_records.extend(para_sft)
+
+    # 2. Grounded RAG SFT dialogues (positive reading + negative irrelevant-context abstention)
+    eff_rag_count = rag_count if rag_count is not None else (1600 if include_open_chat else 320)
+    rag_sft = generate_rag_sft(count=eff_rag_count, seed=seed) if eff_rag_count > 0 else []
+    sft_records.extend(rag_sft)
+
+    # 3. Core reasoning (<|think|>), tool-use, and foundational dialogues
+    core_reps = 6 if include_open_chat else 3
     for _ in range(core_reps):
         for dlg in CORE_DIALOGUES:
             sft_records.append({
@@ -626,16 +685,18 @@ def build_chat_datasets(
                 "messages": [{"role": "system", "content": DEFAULT_SYSTEM_PROMPT}] + dlg,
             })
 
-    # Curated Camtinel/AION scenarios
+    # 4. Curated & balanced EN/FR cybersecurity & Mobile Money threat triage
     for ex in cyber_reasoning.curated_examples(seed=seed):
         sft_records.append(_cyber_example_to_chat(ex, rng))
-
-    # Balanced generated scam + legitimate threat-reasoning conversations
     for ex in cyber_reasoning.generate(cyber_count, seed=seed):
         sft_records.append(_cyber_example_to_chat(ex, rng))
 
     dpo_records: list[dict] = []
-    dpo_core_reps = 20 if include_open_chat else 8
+    dpo_kb_reps = 12 if include_open_chat else 4
+    kb_dpo = generate_self_awareness_dpo(reps=dpo_kb_reps)
+    dpo_records.extend(kb_dpo)
+
+    dpo_core_reps = 10 if include_open_chat else 4
     for _ in range(dpo_core_reps):
         for pair in CORE_DPO_PAIRS:
             dpo_records.append({"source": "aion-core-dpo", **pair})
@@ -689,6 +750,9 @@ def build_chat_datasets(
         "dpo_path": str(dpo_path),
         "sft_count": len(sft_records),
         "dpo_count": len(dpo_records),
+        "paraphrase_sft": len(para_sft),
+        "rag_sft": len(rag_sft),
+        "kb_dpo": len(kb_dpo),
         "open_sft_merged": open_sft_n,
         "open_dpo_merged": open_dpo_n,
         "flywheel_sft_merged": fly_sft_n,
@@ -701,8 +765,12 @@ def main() -> None:
     parser.add_argument("--project", default="aion-01")
     parser.add_argument("--cyber-count", type=int, default=160)
     parser.add_argument("--dpo-cyber-count", type=int, default=36)
+    parser.add_argument("--rag-count", type=int, default=None,
+                        help="Number of grounded RAG SFT examples (default: 1600 with open chat, 320 local)")
+    parser.add_argument("--paraphrase-reps", type=int, default=None,
+                        help="Repetitions of the paraphrased sovereign knowledge corpus")
     parser.add_argument("--include-open-chat", action="store_true",
-                        help="Blend HuggingFaceTB/smoltalk + UltraFeedback for open-domain chat fluency")
+                        help="Blend quality-filtered HuggingFaceTB/smoltalk + UltraFeedback")
     parser.add_argument("--open-sft-count", type=int, default=40000)
     parser.add_argument("--open-dpo-count", type=int, default=8000)
     parser.add_argument("--seed", type=int, default=42)
@@ -712,6 +780,8 @@ def main() -> None:
         project_name=args.project,
         cyber_count=args.cyber_count,
         dpo_cyber_count=args.dpo_cyber_count,
+        rag_count=args.rag_count,
+        paraphrase_reps=args.paraphrase_reps,
         include_open_chat=args.include_open_chat,
         open_sft_count=args.open_sft_count,
         open_dpo_count=args.open_dpo_count,
