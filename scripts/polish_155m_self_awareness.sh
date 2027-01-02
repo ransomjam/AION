@@ -15,14 +15,37 @@
 #   bash scripts/polish_155m_self_awareness.sh /path/to/aion-155m-bundle.tar.gz /path/to/aion-155m-v2-bundle.tar.gz
 set -euo pipefail
 
-IN_BUNDLE="${1:?Usage: bash scripts/polish_155m_self_awareness.sh <input_bundle.tar.gz> [output_bundle.tar.gz]}"
+IN_BUNDLE="${1:-auto}"
 OUT_BUNDLE="${2:-aion-155m-v2-bundle.tar.gz}"
 PROJECT="${AION_PROJECT:-aion-01}"
 
 export PYTHONUNBUFFERED=1
 echo "=== AION-0.3-155M-v2 Track 1 Sovereign Polish ==="
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
-gzip -t "$IN_BUNDLE" && echo "Verified input archive: $IN_BUNDLE"
+
+# Auto-discover either a .tar.gz archive OR a Kaggle auto-extracted dataset directory
+if [ -z "$IN_BUNDLE" ] || [ "$IN_BUNDLE" = "auto" ]; then
+  IN_BUNDLE=$(find /kaggle/input /kaggle/working /content -maxdepth 4 -name "aion-155m-bundle.tar.gz" 2>/dev/null | head -n 1 || true)
+  if [ -z "$IN_BUNDLE" ]; then
+    MF=$(find /kaggle/input /kaggle/working /content -maxdepth 5 -name "bundle_manifest.json" 2>/dev/null | head -n 1 || true)
+    if [ -n "$MF" ]; then
+      IN_BUNDLE=$(dirname "$MF")
+    fi
+  fi
+fi
+
+if [ -z "$IN_BUNDLE" ] || [ ! -e "$IN_BUNDLE" ]; then
+  echo "ERROR: Could not find aion-155m-bundle.tar.gz or an extracted bundle_manifest.json."
+  echo "Searched /kaggle/input, /kaggle/working, /content."
+  ls -la /kaggle/input 2>/dev/null || true
+  exit 1
+fi
+
+if [ -f "$IN_BUNDLE" ]; then
+  gzip -t "$IN_BUNDLE" && echo "Verified input archive: $IN_BUNDLE"
+else
+  echo "Detected auto-extracted bundle directory (Kaggle dataset): $IN_BUNDLE"
+fi
 pip install -q --upgrade datasets
 
 echo "── [1/5] Unpacking existing 113.3M sovereign bundle ──"

@@ -87,6 +87,34 @@ def pack_bundle(project_name: str, model_id: str | None, out_path: Path) -> Path
     return out_path
 
 
+def _restore_from_dir(src_dir: Path, project) -> dict:
+    manifest_path = src_dir / "bundle_manifest.json"
+    if not manifest_path.is_file():
+        matches = list(src_dir.rglob("bundle_manifest.json"))
+        if not matches:
+            raise SystemExit(f"bundle_manifest.json not found inside {src_dir}")
+        manifest_path = matches[0]
+        src_dir = manifest_path.parent
+
+    meta = json.loads(manifest_path.read_text(encoding="utf-8"))
+    for arc, expected in meta["checksums"].items():
+        actual = _sha256(src_dir / arc)
+        if actual != expected:
+            raise SystemExit(f"CHECKSUM MISMATCH for {arc}: expected {expected}, got {actual}")
+
+    mid = meta["model_id"]
+    tid = meta["tokenizer_id"]
+    dst_m = project.dir("models") / mid
+    dst_t = project.dir("tokenizers") / tid
+    if dst_m.exists():
+        shutil.rmtree(dst_m)
+    if dst_t.exists():
+        shutil.rmtree(dst_t)
+    shutil.copytree(src_dir / "models" / mid, dst_m)
+    shutil.copytree(src_dir / "tokenizers" / tid, dst_t)
+    return meta
+
+
 def unpack_bundle(bundle_path: Path, project_name: str) -> dict:
     store = ProjectStore(ROOT / "workspace")
     try:
@@ -94,27 +122,17 @@ def unpack_bundle(bundle_path: Path, project_name: str) -> dict:
     except Exception:
         project = store.create(project_name, description="AION sovereign project")
 
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_dir = Path(tmp)
-        with tarfile.open(bundle_path, "r:gz") as tar:
-            tar.extractall(tmp_dir, filter="data")
+    if bundle_path.is_dir():
+        meta = _restore_from_dir(bundle_path, project)
+    else:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            with tarfile.open(bundle_path, "r:gz") as tar:
+                tar.extractall(tmp_dir, filter="data")
+            meta = _restore_from_dir(tmp_dir, project)
 
-        meta = json.loads((tmp_dir / "bundle_manifest.json").read_text(encoding="utf-8"))
-        for arc, expected in meta["checksums"].items():
-            actual = _sha256(tmp_dir / arc)
-            if actual != expected:
-                raise SystemExit(f"CHECKSUM MISMATCH for {arc}: expected {expected}, got {actual}")
-
-        mid = meta["model_id"]
-        tid = meta["tokenizer_id"]
-        dst_m = project.dir("models") / mid
-        dst_t = project.dir("tokenizers") / tid
-        if dst_m.exists():
-            shutil.rmtree(dst_m)
-        if dst_t.exists():
-            shutil.rmtree(dst_t)
-        shutil.copytree(tmp_dir / "models" / mid, dst_m)
-        shutil.copytree(tmp_dir / "tokenizers" / tid, dst_t)
+    mid = meta["model_id"]
+    tid = meta["tokenizer_id"]
 
     # Smoke verify weights + tokenizer match by running a real greedy generation
     model = AionModelStore(project.dir("models")).load(mid)
