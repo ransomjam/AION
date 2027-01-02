@@ -219,7 +219,7 @@
           model_id: state.modelId,
           messages: state.messages,
           temperature: 0.3,
-          max_new_tokens: 192,
+          max_new_tokens: 224,
         },
         (ev, data) => {
           if (ev === "start") {

@@ -28,6 +28,7 @@ from aion.chat import (
     ConversationStore,
     DEFAULT_SYSTEM_PROMPT,
     ProjectRetriever,
+    SovereignKnowledgeBase,
     ToolRegistry,
     build_self_awareness_decision,
     evaluate_probe,
@@ -637,12 +638,10 @@ def stream_public_chat(
     citations: list[dict] = []
     rag_context = ""
     if rag_grounded:
-        retriever = ProjectRetriever(project.data_dir())
-        citations = retriever.search(
-            user_text, top_k=2, include_sovereign_kb=True, kb_min_score=2.0
-        )
+        kb = SovereignKnowledgeBase()
+        citations = kb.search(user_text, top_k=2, min_score=2.0)
         if citations:
-            rag_context = ProjectRetriever.format_context(citations)
+            rag_context = SovereignKnowledgeBase.format_context(citations)
             emit("citations", {"citations": citations})
 
     prompt = ChatTemplate.render_prompt(

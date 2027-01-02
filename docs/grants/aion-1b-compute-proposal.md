@@ -21,7 +21,8 @@ Before requesting 1B-scale compute, we proved the complete end-to-end sovereign 
 | **`AION-Cyber-Specialist`** | 14.16M | 4,096 | FineWeb-Edu (180M tok) | 2.2515 | **73.04%** / `+2.156` | 23–33 tok/s |
 | **`AION-STEM-Textbooks`** | 14.16M | 4,096 | Cosmopedia v2 (180M tok) | 2.5451 *(9.16 val PPL)* | 68.19% / `+1.041` | 23–33 tok/s |
 | **`AION-0.2-Medium`** | 39.60M | 8,192 | FineWeb-Edu + Cosmopedia (700M tok) | 2.0267 | — | 12–16 tok/s |
-| **`AION-0.3-155M` *(Flagship)*** | **113.27M** | **16,384** | FineWeb-Edu + Cosmopedia (600M tok) | **1.9266** | 68.73% / **`+2.327`** | 5–8 tok/s |
+| **`AION-0.3-155M`** | **113.27M** | **16,384** | FineWeb-Edu + Cosmopedia (600M tok) | **1.9266** | 68.73% / `+2.327` | 5–8 tok/s |
+| **`AION-0.3-155M-v2` *(Flagship, RAG + Self-Awareness)*** | **113.27M** | **16,384** | Paraphrase + Sovereign RAG SFT + RPO-DPO | — | **80.31%** / **`+3.766`** | 5–8 tok/s |
 
 Monotonic scaling verified across an **8× parameter jump** (`14.16M → 39.60M → 113.27M`) with out-of-domain BPC dropping cleanly **`2.3086 → 2.0267 → 1.9266`**, bilingual French/English fluency, and exact verbatim entity/URL extraction on regional mobile-money phishing triage.
 

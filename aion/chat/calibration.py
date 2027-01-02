@@ -292,6 +292,10 @@ def trim_to_clean_sentence(text: str) -> str:
     src = (text or "").strip()
     if not src:
         return src
+    # Strip any trailing dangling list stub like "\n3." or "\n-"
+    src = re.sub(r"(?:\n\s*(?:\d+\.|[-*])\s*)+$", "", src).strip()
+    if not src:
+        return (text or "").strip()
     if src[-1] in ".!?»\"')`" or src.endswith("```"):
         return src
     # Do not cut inside an open fenced code block
@@ -302,11 +306,12 @@ def trim_to_clean_sentence(text: str) -> str:
     for m in re.finditer(r"[.!?](?:\s|$)", src):
         best = m.end()
     if best >= int(len(src) * 0.45):
-        return src[:best].strip()
+        out = re.sub(r"(?:\n\s*(?:\d+\.|[-*])\s*)+$", "", src[:best].strip()).strip()
+        return out or src[:best].strip()
     nl = src.rfind("\n")
     if nl >= int(len(src) * 0.55):
-        candidate = src[:nl].strip()
-        if candidate and not re.match(r"^\d+\.?$", candidate.splitlines()[-1].strip()):
+        candidate = re.sub(r"(?:\n\s*(?:\d+\.|[-*])\s*)+$", "", src[:nl].strip()).strip()
+        if candidate:
             return candidate
     return src
 

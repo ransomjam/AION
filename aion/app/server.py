@@ -372,7 +372,7 @@ class AionHandler(BaseHTTPRequestHandler):
                 emit=emit,
                 cancel_event=cancel_ev,
                 temperature=float(body.get("temperature", 0.3)),
-                max_new_tokens=int(body.get("max_new_tokens", 192)),
+                max_new_tokens=int(body.get("max_new_tokens", 224)),
                 request_id=req_id,
             )
         except Exception as exc:  # noqa: BLE001
