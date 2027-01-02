@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from aion.chat.sessions import SessionNotFound
+from aion.chat.telemetry import classify_request_source
 from aion.datasets.store import DatasetExists, DatasetNotFound
 from aion.engine.store import AionModelNotFound
 from aion.gpt.store import GPTNotFound
@@ -126,6 +127,27 @@ POST_ROUTES = {
         ideal_reply=b.get("ideal_reply"),
     ),
     "/api/chat/flywheel/export": lambda b: api.export_flywheel(b["project_id"]),
+    # discussion telemetry & training-gap review (Research OS only; 403 in --public mode)
+    "/api/telemetry/summary": lambda b: api.telemetry_summary(b["project_id"]),
+    "/api/telemetry/sessions": lambda b: api.telemetry_sessions(
+        b["project_id"], limit=b.get("limit", 50), source=b.get("source"),
+    ),
+    "/api/telemetry/list": lambda b: api.telemetry_list(
+        b["project_id"],
+        limit=b.get("limit", 200),
+        source=b.get("source"),
+        surface=b.get("surface"),
+        session_id=b.get("session_id"),
+        only_flagged=b.get("only_flagged", False),
+        review_status=b.get("review_status"),
+    ),
+    "/api/telemetry/review": lambda b: api.telemetry_review(
+        b["project_id"],
+        b["record_id"],
+        status=b["status"],
+        ideal_reply=b.get("ideal_reply"),
+        notes=b.get("notes"),
+    ),
     "/api/chat/tools": lambda b: api.list_tools(b["project_id"]),
     "/api/chat/complete": lambda b: api.chat_complete(
         b["project_id"], b["session_id"], b["model_id"], b.get("message", ""),
@@ -167,6 +189,16 @@ class AionHandler(BaseHTTPRequestHandler):
     def _public_project_id(self) -> str:
         return str(getattr(self.server, "public_project", "aion-01"))
 
+    def _request_source_meta(self) -> tuple[str, str, str]:
+        client_ip = str(self.client_address[0]) if self.client_address else ""
+        host = str(self.headers.get("Host") or "")
+        xff = str(self.headers.get("X-Forwarded-For") or "")
+        cf_ip = str(self.headers.get("CF-Connecting-IP") or "")
+        source, client_hash = classify_request_source(
+            client_ip=client_ip, host_header=host, forwarded_for=xff, cf_ip=cf_ip
+        )
+        return source, client_hash, host
+
     def do_GET(self) -> None:
         path = urlparse(self.path).path
         if path in ("/chat", "/chat/"):
@@ -201,6 +233,19 @@ class AionHandler(BaseHTTPRequestHandler):
             try:
                 body = self._read_json()
                 self._send_json(200, api.stop_generation(body.get("request_id", "")))
+            except (ValueError, TypeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+            return
+        if path == "/api/public/chat/feedback":
+            try:
+                body = self._read_json()
+                project = self._resolve_public_project()
+                res = api.public_record_feedback(
+                    project, str(body.get("record_id") or ""), body.get("rating")
+                )
+                self._send_json(200, res)
+            except (ProjectNotFound, KeyError) as exc:
+                self._send_json(404, {"error": str(exc)})
             except (ValueError, TypeError) as exc:
                 self._send_json(400, {"error": str(exc)})
             return
@@ -275,6 +320,7 @@ class AionHandler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError, OSError):
                 cancel_ev.set()
 
+        source, client_hash, req_host = self._request_source_meta()
         try:
             runtime.run_chat_turn(
                 project,
@@ -295,6 +341,9 @@ class AionHandler(BaseHTTPRequestHandler):
                 enable_thinking=bool(body.get("enable_thinking", False)),
                 seed=int(body["seed"]) if body.get("seed") is not None else None,
                 request_id=req_id,
+                source=source,
+                client_hash=client_hash,
+                host=req_host,
             )
         except Exception as exc:  # noqa: BLE001
             emit("error", {"error": str(exc)})
@@ -364,6 +413,7 @@ class AionHandler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError, OSError):
                 cancel_ev.set()
 
+        source, client_hash, req_host = self._request_source_meta()
         try:
             runtime.stream_public_chat(
                 project,
@@ -374,6 +424,10 @@ class AionHandler(BaseHTTPRequestHandler):
                 temperature=float(body.get("temperature", 0.3)),
                 max_new_tokens=int(body.get("max_new_tokens", 224)),
                 request_id=req_id,
+                session_id=body.get("session_id"),
+                source=source,
+                client_hash=client_hash,
+                host=req_host,
             )
         except Exception as exc:  # noqa: BLE001
             emit("error", {"error": str(exc)})

@@ -17,9 +17,15 @@
   const stopBtn = document.getElementById("stopBtn");
   const starterPrompts = document.getElementById("starterPrompts");
 
+  function makeSessionId() {
+    if (window.crypto && crypto.randomUUID) return "pub-" + crypto.randomUUID().slice(0, 12);
+    return "pub-" + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+  }
+
   const state = {
     models: [],
     modelId: "",
+    sessionId: makeSessionId(),
     messages: [],
     streaming: false,
     requestId: null,
@@ -124,6 +130,7 @@
 
   function resetChat() {
     if (state.streaming) stopGeneration();
+    state.sessionId = makeSessionId();
     state.messages = [];
     thread.innerHTML = "";
     thread.classList.add("hidden");
@@ -217,6 +224,7 @@
         "/api/public/chat/stream",
         {
           model_id: state.modelId,
+          session_id: state.sessionId,
           messages: state.messages,
           temperature: 0.3,
           max_new_tokens: 224,
@@ -319,6 +327,35 @@
           slot.meta.appendChild(info);
         }
         slot.meta.appendChild(copyBtn);
+        if (finalMeta && finalMeta.record_id) {
+          const recId = finalMeta.record_id;
+          let currentRating = null;
+          const upBtn = document.createElement("button");
+          upBtn.type = "button";
+          upBtn.className = "copy-btn rate-btn";
+          upBtn.title = "Helpful response";
+          upBtn.textContent = "👍";
+          const downBtn = document.createElement("button");
+          downBtn.type = "button";
+          downBtn.className = "copy-btn rate-btn";
+          downBtn.title = "Needs improvement";
+          downBtn.textContent = "👎";
+
+          const sendRating = (val) => {
+            const next = currentRating === val ? null : val;
+            currentRating = next;
+            upBtn.classList.toggle("active-up", next === "up");
+            downBtn.classList.toggle("active-down", next === "down");
+            fetch("/api/public/chat/feedback", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ record_id: recId, rating: next }),
+            }).catch(() => {});
+          };
+          upBtn.onclick = () => sendRating("up");
+          downBtn.onclick = () => sendRating("down");
+          slot.meta.append(upBtn, downBtn);
+        }
         slot.meta.classList.remove("hidden");
       } else {
         if (slot.cursor && slot.cursor.parentNode) slot.cursor.remove();

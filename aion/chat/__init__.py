@@ -23,6 +23,7 @@ from .knowledge import (
 )
 from .rag import ProjectRetriever
 from .sessions import ConversationStore, SessionNotFound
+from .telemetry import DiscussionRecorder, anonymize_client, classify_request_source
 from .template import (
     ASST_TOK,
     ChatMessage,
@@ -50,6 +51,7 @@ __all__ = [
     "THINK_START", "THINK_END", "TOOL_START", "TOOL_END",
     "TOOL_RES_START", "TOOL_RES_END",
     "ConversationStore", "SessionNotFound",
+    "DiscussionRecorder", "anonymize_client", "classify_request_source",
     "ProjectRetriever",
     "KNOWLEDGE_CARDS", "KnowledgeCard", "SovereignKnowledgeBase",
     "generate_paraphrase_sft", "generate_rag_sft", "generate_self_awareness_dpo",

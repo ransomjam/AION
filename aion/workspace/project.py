@@ -25,6 +25,7 @@ SUBDIRS = (
     "evaluations",
     "exports",
     "conversations", # interactive chat sessions & feedback flywheel
+    "telemetry",     # recorded local & online discussions for training review
     "cache",         # all derived artifacts, safely deletable
     "logs",          # job records + run logs
 )

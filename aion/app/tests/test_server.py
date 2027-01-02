@@ -241,11 +241,15 @@ class ServerSmokeTest(unittest.TestCase):
             self._url("/api/public/chat/stream"),
             data=json.dumps({
                 "model_id": mid,
+                "session_id": "pub-smoke-1",
                 "messages": [{"role": "user", "content": "What about MoMo PIN?"}],
                 "max_new_tokens": 10,
                 "temperature": 0.0,
             }).encode(),
-            headers={"Content-Type": "application/json"},
+            headers={
+                "Content-Type": "application/json",
+                "X-Forwarded-For": "203.0.113.42",
+            },
             method="POST",
         )
         with urllib.request.urlopen(pub_req, timeout=10) as resp:
@@ -254,6 +258,27 @@ class ServerSmokeTest(unittest.TestCase):
         self.assertIn("event: start", pub_sse)
         self.assertIn("event: token", pub_sse)
         self.assertIn("event: done", pub_sse)
+        self.assertIn('"record_id"', pub_sse)
+
+        # Extract record_id from the final SSE done event and submit public feedback
+        done_lines = [ln for ln in pub_sse.splitlines() if ln.startswith("data:") and '"record_id"' in ln]
+        done_payload = json.loads(done_lines[-1][len("data:"):].strip())
+        rec_id = done_payload["record_id"]
+        self.assertTrue(rec_id.startswith("rec-"))
+
+        st, fb_pub = self._post("/api/public/chat/feedback", {"record_id": rec_id, "rating": "up"})
+        self.assertEqual(st, 200)
+        self.assertTrue(fb_pub["ok"])
+
+        # Verify automatic telemetry recorded the online public discussion & unified flywheel
+        st, tel_sum = self._post("/api/telemetry/summary", {"project_id": "chatproj"})
+        self.assertEqual(st, 200)
+        self.assertGreaterEqual(tel_sum["online_turns"], 1)
+        self.assertEqual(tel_sum["thumbs_up"], 1)
+
+        st, tel_sess = self._post("/api/telemetry/sessions", {"project_id": "chatproj"})
+        self.assertEqual(st, 200)
+        self.assertTrue(any(s["session_id"] == "pub-smoke-1" for s in tel_sess["sessions"]))
 
         # Offline real-time query triggers immediate self-awareness abstention with suggestions
         rt_req = urllib.request.Request(
@@ -296,6 +321,18 @@ class ServerSmokeTest(unittest.TestCase):
                 urllib.request.urlopen(req, timeout=5)
             self.assertEqual(ctx2.exception.code, 403)
             ctx2.exception.close()
+
+            # Telemetry read endpoints must also be strictly locked in --public mode
+            req_tel = urllib.request.Request(
+                f"http://127.0.0.1:{pub_port}/api/telemetry/summary",
+                data=b'{"project_id":"chatproj"}',
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx3:
+                urllib.request.urlopen(req_tel, timeout=5)
+            self.assertEqual(ctx3.exception.code, 403)
+            ctx3.exception.close()
         finally:
             pub_srv.shutdown()
             pub_srv.server_close()

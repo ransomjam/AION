@@ -20,7 +20,13 @@ from aion.datasets import (
 )
 from aion.tokenizers import ByteLevelBPETokenizer, TokenizerNotFound, TokenizerStore
 from aion.embeddings import CBOWEmbedding, EmbeddingNotFound, EmbeddingStore
-from aion.chat import ConversationStore, ProjectRetriever, SessionNotFound, ToolRegistry
+from aion.chat import (
+    ConversationStore,
+    DiscussionRecorder,
+    ProjectRetriever,
+    SessionNotFound,
+    ToolRegistry,
+)
 from . import labs, runtime
 
 __all__ = [
@@ -38,6 +44,8 @@ __all__ = [
     "list_models", "get_model", "delete_model",
     "list_sessions", "create_session", "get_session", "update_session",
     "delete_session", "clear_session", "set_message_feedback", "export_flywheel",
+    "telemetry_summary", "telemetry_list", "telemetry_sessions", "telemetry_review",
+    "public_record_feedback",
     "chat_complete", "stop_generation", "list_tools",
     "evaluate_model", "list_evaluations", "compare_models",
     "set_workspace_root",
@@ -641,25 +649,84 @@ def set_message_feedback(
     return {"session": s}
 
 
+def _telemetry_store(project) -> DiscussionRecorder:
+    return DiscussionRecorder(project.dir("telemetry"))
+
+
+def telemetry_summary(project_id) -> dict:
+    project = _store().open(project_id)
+    return _telemetry_store(project).analyze_training_gaps()
+
+
+def telemetry_list(
+    project_id,
+    *,
+    limit=200,
+    source=None,
+    surface=None,
+    session_id=None,
+    only_flagged=False,
+    review_status=None,
+) -> dict:
+    project = _store().open(project_id)
+    records = _telemetry_store(project).list_records(
+        limit=int(limit),
+        source=source or None,
+        surface=surface or None,
+        session_id=session_id or None,
+        only_flagged=bool(only_flagged),
+        review_status=review_status or None,
+    )
+    return {"records": records, "count": len(records)}
+
+
+def telemetry_sessions(project_id, *, limit=50, source=None) -> dict:
+    project = _store().open(project_id)
+    sessions = _telemetry_store(project).list_sessions(limit=int(limit), source=source or None)
+    return {"sessions": sessions, "count": len(sessions)}
+
+
+def telemetry_review(project_id, record_id, *, status, ideal_reply=None, notes=None) -> dict:
+    project = _store().open(project_id)
+    ev = _telemetry_store(project).set_review(
+        record_id, status=status, ideal_reply=ideal_reply, notes=notes
+    )
+    return {"review": ev}
+
+
+def public_record_feedback(project, record_id: str, rating: str | None) -> dict:
+    ev = _telemetry_store(project).set_feedback(record_id, rating)
+    return {"ok": True, "record_id": ev["record_id"], "rating": ev["rating"]}
+
+
 def export_flywheel(project_id) -> dict:
-    """Export rated chats to SFT & DPO JSONL files under ``exports/``."""
+    """Export rated chats (Research OS + Public/Online discussions) to ``exports/``."""
     import json
     project = _store().open(project_id)
-    data = _conv_store(project).export_flywheel()
+    conv_data = _conv_store(project).export_flywheel()
+    tel_data = _telemetry_store(project).export_flywheel()
+
+    all_sft = list(conv_data["sft"]) + list(tel_data["sft"])
+    all_dpo = list(conv_data["dpo"]) + list(tel_data["dpo"])
+
     exp_dir = project.dir("exports")
     sft_path = exp_dir / "flywheel_sft.jsonl"
     dpo_path = exp_dir / "flywheel_dpo.jsonl"
     sft_path.write_text(
-        "\n".join(json.dumps(r, ensure_ascii=False) for r in data["sft"]) + ("\n" if data["sft"] else ""),
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in all_sft) + ("\n" if all_sft else ""),
         encoding="utf-8",
     )
     dpo_path.write_text(
-        "\n".join(json.dumps(r, ensure_ascii=False) for r in data["dpo"]) + ("\n" if data["dpo"] else ""),
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in all_dpo) + ("\n" if all_dpo else ""),
         encoding="utf-8",
     )
     return {
-        "sft_count": data["sft_count"],
-        "dpo_count": data["dpo_count"],
+        "sft_count": len(all_sft),
+        "dpo_count": len(all_dpo),
+        "research_sft_count": conv_data["sft_count"],
+        "research_dpo_count": conv_data["dpo_count"],
+        "public_sft_count": tel_data["sft_count"],
+        "public_dpo_count": tel_data["dpo_count"],
         "sft_path": str(sft_path),
         "dpo_path": str(dpo_path),
     }

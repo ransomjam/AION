@@ -27,10 +27,12 @@ from aion.chat import (
     ChatTemplate,
     ConversationStore,
     DEFAULT_SYSTEM_PROMPT,
+    DiscussionRecorder,
     ProjectRetriever,
     SovereignKnowledgeBase,
     ToolRegistry,
     build_self_awareness_decision,
+    detect_language,
     evaluate_probe,
     has_repetition_collapse,
     is_realtime_offline_query,
@@ -215,6 +217,9 @@ def run_chat_turn(
     enable_thinking: bool = False,
     seed: int | None = None,
     request_id: str | None = None,
+    source: str = "local",
+    client_hash: str = "local",
+    host: str = "",
 ) -> dict:
     """Execute one interactive multi-turn chat round with optional streaming, RAG, and tools."""
     emit = emit or (lambda _ev, _data: None)
@@ -347,8 +352,37 @@ def run_chat_turn(
     session = conv_store.append_message(session_id, assistant_msg)
     msg_index = len(session["messages"]) - 1
 
+    # Mirror every Research OS chat turn into the unified discussion telemetry log
+    record_id = ""
+    try:
+        rec = DiscussionRecorder(project.dir("telemetry")).record_turn(
+            session_id=session_id,
+            user_message=user_message,
+            assistant_reply=assistant_msg["content"],
+            model_id=model_id,
+            model_name=manifest.get("name", model_id),
+            param_count=int(manifest.get("param_count") or 0),
+            surface="research_os",
+            source=source,
+            client_hash=client_hash,
+            host=host,
+            turn_index=sum(1 for m in session["messages"] if m.get("role") == "user"),
+            abstained=False,
+            calibration_reason="research_os",
+            raw_entropy=result.metrics.mean_raw_entropy,
+            raw_top1_prob=result.metrics.mean_raw_top1_prob,
+            citations=citations,
+            language=detect_language(user_message),
+            metrics=result.metrics.to_dict(),
+            request_id=req_id,
+        )
+        record_id = rec["id"]
+    except Exception:
+        pass
+
     payload = {
         "request_id": req_id,
+        "record_id": record_id,
         "session": session,
         "message": assistant_msg,
         "message_index": msg_index,
@@ -544,8 +578,13 @@ def stream_public_chat(
     max_new_tokens: int = 192,
     request_id: str | None = None,
     calibration: CalibrationConfig | None = None,
+    session_id: str | None = None,
+    source: str = "local",
+    client_hash: str = "local",
+    host: str = "",
+    record_telemetry: bool = True,
 ) -> dict:
-    """Stateless, disk-safe SSE chat generation with epistemic self-awareness."""
+    """Stateless-UI SSE chat generation with epistemic self-awareness and auto-recording."""
     public_models = list_public_models(project)
     if not public_models:
         raise AionModelNotFound("No trained AION models are available yet.")
@@ -554,6 +593,9 @@ def stream_public_chat(
     target_id = model_id if (model_id and model_id in allowed_ids) else public_models[0]["id"]
 
     req_id = request_id or uuid.uuid4().hex[:10]
+    pub_sid = (str(session_id).strip()[:64] if session_id else "") or f"pub-{req_id}"
+    turn_idx = max(1, sum(1 for m in (messages or []) if isinstance(m, dict) and m.get("role") == "user"))
+
     model, tokenizer, manifest, arch = load_model_bundle(project, target_id)
     model_name = manifest.get("name", target_id)
     param_count = int(manifest.get("param_count") or 0)
@@ -568,8 +610,50 @@ def stream_public_chat(
         raise ValueError("Please enter a message.")
     user_text = clean_msgs[-1]["content"]
 
+    def _log_public_turn(
+        *,
+        reply: str,
+        abstained: bool,
+        reason: str,
+        raw_entropy: float | None,
+        raw_top1: float | None,
+        raw_preview: str,
+        cits: list[dict],
+        lang: str,
+        metrics_dict: dict,
+    ) -> str:
+        if not record_telemetry:
+            return ""
+        try:
+            rec = DiscussionRecorder(project.dir("telemetry")).record_turn(
+                session_id=pub_sid,
+                user_message=user_text,
+                assistant_reply=reply,
+                model_id=target_id,
+                model_name=model_name,
+                param_count=param_count,
+                surface="public",
+                source=source,
+                client_hash=client_hash,
+                host=host,
+                turn_index=turn_idx,
+                abstained=abstained,
+                calibration_reason=reason,
+                raw_entropy=raw_entropy,
+                raw_top1_prob=raw_top1,
+                raw_preview=raw_preview,
+                citations=cits,
+                language=lang,
+                metrics=metrics_dict,
+                request_id=req_id,
+            )
+            return rec["id"]
+        except Exception:
+            return ""
+
     emit("start", {
         "request_id": req_id,
+        "session_id": pub_sid,
         "model_id": target_id,
         "model_name": model_name,
         "param_count": param_count,
@@ -584,9 +668,32 @@ def stream_public_chat(
             model_name=model_name,
             param_count=param_count,
         )
+        rt_metrics = {
+            "prompt_tokens": 0,
+            "generated_tokens": 0,
+            "total_tokens": 0,
+            "generation_time_s": 0.0,
+            "tokens_per_sec": 0.0,
+            "mean_entropy": 0.0,
+            "mean_top1_prob": 1.0,
+            "stopped_by": "offline_realtime",
+        }
+        rec_id = _log_public_turn(
+            reply=dec.message,
+            abstained=True,
+            reason=dec.reason,
+            raw_entropy=None,
+            raw_top1=None,
+            raw_preview="",
+            cits=[],
+            lang=dec.language,
+            metrics_dict=rt_metrics,
+        )
         emit("token", {"token": dec.message, "token_id": -1, "step": 0, "prob": 1.0, "elapsed_ms": 0.0})
         payload = {
             "request_id": req_id,
+            "record_id": rec_id,
+            "session_id": pub_sid,
             "model_id": target_id,
             "model_name": model_name,
             "param_count": param_count,
@@ -594,16 +701,7 @@ def stream_public_chat(
             "abstained": True,
             "calibration": dec.to_dict(),
             "raw_preview": "",
-            "metrics": {
-                "prompt_tokens": 0,
-                "generated_tokens": 0,
-                "total_tokens": 0,
-                "generation_time_s": 0.0,
-                "tokens_per_sec": 0.0,
-                "mean_entropy": 0.0,
-                "mean_top1_prob": 1.0,
-                "stopped_by": "offline_realtime",
-            },
+            "metrics": rt_metrics,
         }
         emit("done", payload)
         return payload
@@ -671,9 +769,23 @@ def stream_public_chat(
 
     if cb.abstained and cb.decision is not None:
         dec = cb.decision
+        m_dict = result.metrics.to_dict()
+        rec_id = _log_public_turn(
+            reply=dec.message,
+            abstained=True,
+            reason=dec.reason,
+            raw_entropy=dec.mean_raw_entropy,
+            raw_top1=dec.mean_raw_top1,
+            raw_preview=raw_content[:260],
+            cits=citations,
+            lang=dec.language,
+            metrics_dict=m_dict,
+        )
         emit("token", {"token": dec.message, "token_id": -1, "step": 0, "prob": 1.0, "elapsed_ms": 0.0})
         payload = {
             "request_id": req_id,
+            "record_id": rec_id,
+            "session_id": pub_sid,
             "model_id": target_id,
             "model_name": model_name,
             "param_count": param_count,
@@ -681,7 +793,7 @@ def stream_public_chat(
             "abstained": True,
             "calibration": dec.to_dict(),
             "raw_preview": raw_content[:260],
-            "metrics": result.metrics.to_dict(),
+            "metrics": m_dict,
         }
         emit("done", payload)
         return payload
@@ -699,13 +811,27 @@ def stream_public_chat(
             "reason": "confident",
             "mean_raw_entropy": result.metrics.mean_raw_entropy,
             "mean_raw_top1": result.metrics.mean_raw_top1_prob,
-            "language": "en",
+            "language": detect_language(user_text),
             "badge": "",
             "suggestions": [],
         }
     )
+    m_dict = result.metrics.to_dict()
+    rec_id = _log_public_turn(
+        reply=final_content,
+        abstained=False,
+        reason=dec_dict.get("reason", "confident"),
+        raw_entropy=dec_dict.get("mean_raw_entropy"),
+        raw_top1=dec_dict.get("mean_raw_top1"),
+        raw_preview="",
+        cits=citations,
+        lang=dec_dict.get("language", detect_language(user_text)),
+        metrics_dict=m_dict,
+    )
     payload = {
         "request_id": req_id,
+        "record_id": rec_id,
+        "session_id": pub_sid,
         "model_id": target_id,
         "model_name": model_name,
         "param_count": param_count,
@@ -714,7 +840,7 @@ def stream_public_chat(
         "calibration": dec_dict,
         "citations": citations,
         "raw_preview": "",
-        "metrics": result.metrics.to_dict(),
+        "metrics": m_dict,
     }
     emit("done", payload)
     return payload
