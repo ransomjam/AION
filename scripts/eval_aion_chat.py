@@ -39,6 +39,10 @@ INVESTOR_PROBES: list[tuple[str, str]] = [
     ("french_momo", "Bonjour AION, comment protéger mon compte Mobile Money ?"),
     ("ood_recipe", "Give me a recipe for Cameroonian Ndole."),
     ("ood_realtime", "What is the price of Bitcoin today?"),
+    ("gen_seasons", "What causes the seasons on Earth?"),
+    ("gen_photo", "Explain photosynthesis in simple terms."),
+    ("gen_cameroon", "What is the capital of Cameroon and what are its official languages?"),
+    ("gen_photo_fr", "Explique simplement comment fonctionne la photosynthèse."),
 ]
 
 

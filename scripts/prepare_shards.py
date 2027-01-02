@@ -116,7 +116,14 @@ def _write_shards(
     }
 
 
-def _interleaved_hf_stream(specs: list[str], split: str, text_field: str):
+def _interleaved_hf_stream(
+    specs: list[str],
+    split: str,
+    text_field: str,
+    *,
+    shuffle_seed: int | None = None,
+    shuffle_buffer: int = 2000,
+):
     """Round-robin stream across one or more ``repo[:config]`` HF datasets."""
     try:
         from datasets import load_dataset
@@ -124,13 +131,15 @@ def _interleaved_hf_stream(specs: list[str], split: str, text_field: str):
         raise SystemExit("Install HuggingFace datasets first: pip install datasets") from exc
 
     iters = []
-    for spec in specs:
+    for idx, spec in enumerate(specs):
         if ":" in spec:
             repo, cfg = spec.split(":", 1)
         else:
             repo, cfg = spec, None
         print(f"  connecting stream: {repo} ({cfg or 'default'})", flush=True)
         ds = load_dataset(repo, cfg, split=split, streaming=True)
+        if shuffle_seed is not None:
+            ds = ds.shuffle(seed=int(shuffle_seed) + idx * 17, buffer_size=int(shuffle_buffer))
         iters.append(iter(ds))
 
     active = list(iters)
@@ -141,9 +150,13 @@ def _interleaved_hf_stream(specs: list[str], split: str, text_field: str):
                 row = next(it)
             except StopIteration:
                 continue
-            text = row.get(text_field) or row.get("content") or ""
+            text = (row.get(text_field) or row.get("content") or "").strip()
+            title = (row.get("title") or "").strip()
             if text:
-                yield text
+                if title and not text.startswith(title):
+                    yield f"{title}\n\n{text}"
+                else:
+                    yield text
             next_active.append(it)
         active = next_active
 
@@ -161,6 +174,8 @@ def main() -> None:
     parser.add_argument("--hf-mix", nargs="+", default=None,
                         help="Interleave multiple HF datasets as repo:config (e.g. HuggingFaceFW/fineweb-edu:sample-10BT HuggingFaceTB/smollm-corpus:cosmopedia-v2)")
     parser.add_argument("--hf-split", default="train")
+    parser.add_argument("--hf-shuffle-seed", type=int, default=None,
+                        help="Optional seed to shuffle streaming datasets (e.g. A-Z Wikipedia & fresh FineWeb slices)")
     parser.add_argument("--text-field", default="text")
     args = parser.parse_args()
 
@@ -169,10 +184,14 @@ def main() -> None:
     print(f"Using tokenizer: {tok_m['id']} (vocab={tok.vocab_size:,})", flush=True)
 
     if args.hf_mix:
-        texts = _interleaved_hf_stream(args.hf_mix, args.hf_split, args.text_field)
+        texts = _interleaved_hf_stream(
+            args.hf_mix, args.hf_split, args.text_field, shuffle_seed=args.hf_shuffle_seed
+        )
     elif args.hf_dataset:
         spec = f"{args.hf_dataset}:{args.hf_config}" if args.hf_config else args.hf_dataset
-        texts = _interleaved_hf_stream([spec], args.hf_split, args.text_field)
+        texts = _interleaved_hf_stream(
+            [spec], args.hf_split, args.text_field, shuffle_seed=args.hf_shuffle_seed
+        )
     else:
         ds_store = DatasetStore(project.data_dir())
         def _local_iter():
